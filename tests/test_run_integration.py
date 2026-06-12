@@ -1,6 +1,7 @@
 import json
 
 from bombench.config import RunConfig
+from bombench.events import EventLog
 from bombench.providers import Completion, ToolCall
 from bombench.run import execute_run
 from tests.fake_bridge import FakeBridgeServer
@@ -43,7 +44,9 @@ def test_full_run_produces_artifacts_and_score(tmp_path):
 
     assert result["score"] == 100 and result["end"] == "defused"
     assert (run_dir / "config.toml").read_text() == config_path.read_text()
-    assert (run_dir / "events.jsonl").exists()
+    types = [e.type for e in EventLog.read(run_dir / "events.jsonl")]
+    assert "run_start" in types and "session_end" in types
     for name in ("defuser", "expert"):
         history = json.loads((run_dir / "transcripts" / f"{name}.json").read_text())
         assert isinstance(history, list) and history
+        assert all("role" in m and "content" in m for m in history)
