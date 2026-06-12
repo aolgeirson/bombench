@@ -61,3 +61,35 @@ def test_fake_provider_replays_and_records():
     completion = fake.complete(system="S", messages=[], tools=None)
     assert completion.text == "hi" and completion.tool_calls[0].name == "observe"
     assert fake.calls[0]["system"] == "S"
+
+
+def test_openai_assistant_tool_calls_only_has_none_content():
+    messages = [{"role": "assistant", "content": [
+        {"type": "tool_call", "id": "c1", "name": "observe", "args": {}}]}]
+    out = to_openai_messages("S", messages)
+    assert out[1]["content"] is None and out[1]["tool_calls"][0]["id"] == "c1"
+
+
+def test_openai_multiple_tool_results_split():
+    messages = [{"role": "user", "content": [
+        {"type": "tool_result", "tool_call_id": "c1", "content": "a"},
+        {"type": "tool_result", "tool_call_id": "c2", "content": "b"}]}]
+    out = to_openai_messages("S", messages)
+    assert [m["role"] for m in out[1:]] == ["tool", "tool"]
+    assert [m["tool_call_id"] for m in out[1:]] == ["c1", "c2"]
+
+
+def test_openai_pdf_becomes_file_part(tmp_path):
+    pdf = tmp_path / "manual.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    out = to_openai_messages("S", [{"role": "user", "content": [
+        {"type": "pdf", "path": str(pdf)}, {"type": "text", "text": "hi"}]}])
+    part = out[1]["content"][0]
+    assert part["type"] == "file" and part["file"]["filename"] == "manual.pdf"
+    assert part["file"]["file_data"].startswith("data:application/pdf;base64,")
+
+
+def test_anthropic_text_only_round_trip():
+    out = to_anthropic_messages([{"role": "user", "content": [
+        {"type": "text", "text": "hello"}]}])
+    assert out == [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]

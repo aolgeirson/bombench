@@ -77,6 +77,8 @@ def to_openai_messages(system: str, messages: list[dict]) -> list[dict]:
                 entry["tool_calls"] = calls
             out.append(entry)
         else:  # user: tool results become role="tool" messages, the rest one user message
+            # Internal user messages are never mixed (tool_results + text/pdf),
+            # so emitting all tool messages before the user message preserves order.
             for part in msg["content"]:
                 if part["type"] == "tool_result":
                     out.append({"role": "tool", "tool_call_id": part["tool_call_id"],
