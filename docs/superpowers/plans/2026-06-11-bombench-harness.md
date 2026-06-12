@@ -1442,6 +1442,54 @@ git add src/bombench/agents.py tests/test_defuser.py
 git commit -m "feat: DefuserAgent tool loop"
 ```
 
+**Amendments (from Task 7/9 code reviews — both providers require role alternation; Anthropic rejects empty content):**
+
+1. In `BaseAgent._complete`, guard against empty assistant content (a Completion with no text and no tool calls). After building `parts`, before appending to history:
+
+```python
+        if not parts:
+            parts.append({"type": "text", "text": "(no response)"})
+```
+
+2. Add a `_append_user_text` helper to `DefuserAgent` and use it both for the turn-opening text and the nudge (replacing both direct `self.history.append({"role": "user", ...})` calls in `take_turn`):
+
+```python
+    def _append_user_text(self, text: str) -> None:
+        # A capped turn can leave history ending on a user message (tool
+        # results); both provider APIs require alternating roles, so merge
+        # instead of appending a second consecutive user message. Internal
+        # user messages keep tool_result parts before text parts.
+        part = {"type": "text", "text": text}
+        if self.history and self.history[-1]["role"] == "user":
+            self.history[-1]["content"].append(part)
+        else:
+            self.history.append({"role": "user", "content": [part]})
+```
+
+3. Update the invariant comment in `to_openai_messages` (providers.py) to match: internal user messages may mix tool_results and text, but tool_result parts always come first, so the two-pass emit preserves order:
+
+```python
+            # Internal user messages put tool_result parts before any text/pdf
+            # parts, so emitting all tool messages first preserves order.
+```
+
+4. Extra test in `tests/test_defuser.py` — after a capped turn, the next turn must not create consecutive user messages:
+
+```python
+def test_no_consecutive_user_messages_after_capped_turn(tmp_path, game):
+    agent, log = make_defuser(tmp_path, game, [
+        Completion(tool_calls=[ToolCall("c1", "act", {"module_id": 1, "command": "cut 1"})]),
+        Completion(tool_calls=[ToolCall("c2", "send_message", {"text": "ok"})]),
+    ], max_actions=1)
+    assert agent.take_turn(None, round=1).kind == "capped"
+    agent.take_turn(None, round=2)
+    roles = [m["role"] for m in agent.history]
+    assert all(a != b for a, b in zip(roles, roles[1:]))
+    log.close()
+```
+
+Expected test count for the task becomes 7 passed.
+
 ---
 
 ### Task 11: Orchestrator
