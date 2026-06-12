@@ -1,4 +1,5 @@
 """TCP client for the bridge protocol — the only component that knows the wire format."""
+
 from __future__ import annotations
 
 import socket
