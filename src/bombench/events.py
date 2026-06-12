@@ -34,5 +34,6 @@ class EventLog:
     def read(path: Path) -> list[Event]:
         return [
             Event(type=o["type"], round=o["round"], data=o["data"], ts=o["ts"])
-            for o in (json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
+            for o in (json.loads(line)
+                      for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
         ]

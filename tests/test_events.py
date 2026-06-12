@@ -23,3 +23,12 @@ def test_appends_do_not_clobber(tmp_path):
     log2.emit("session_end", round=1, reason="capped")
     log2.close()
     assert len(EventLog.read(path)) == 2
+
+
+def test_read_skips_blank_lines(tmp_path):
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path)
+    log.emit("run_start", round=0, modules=1)
+    log.close()
+    path.write_text(path.read_text() + "\n\n")
+    assert len(EventLog.read(path)) == 1
