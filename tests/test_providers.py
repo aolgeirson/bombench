@@ -1,7 +1,10 @@
 import json
 
-from bombench.providers import (Completion, ToolCall, to_anthropic_messages,
-                                to_openai_messages, to_openai_tools)
+import pytest
+
+from bombench.providers import (Completion, ToolCall, make_provider,
+                                to_anthropic_messages, to_openai_messages,
+                                to_openai_tools)
 
 
 def test_anthropic_tool_call_and_result():
@@ -93,3 +96,8 @@ def test_anthropic_text_only_round_trip():
     out = to_anthropic_messages([{"role": "user", "content": [
         {"type": "text", "text": "hello"}]}])
     assert out == [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+
+
+def test_make_provider_rejects_unknown():
+    with pytest.raises(ValueError, match="unknown provider"):
+        make_provider("watson", "elementary-1")
