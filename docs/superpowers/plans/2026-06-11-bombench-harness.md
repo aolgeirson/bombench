@@ -649,7 +649,7 @@ model = "deepseek/deepseek-chat"
 
 [expert]
 provider = "anthropic"
-model = "claude-fable-5"
+model = "claude-haiku-4"
 manual_pdf = "assets/manual.pdf"
 """
 
@@ -663,7 +663,7 @@ def test_from_toml_parses_all_sections(tmp_path):
     assert cfg.bridge_host == "127.0.0.1"  # default
     assert cfg.bridge_port == 8765
     assert cfg.defuser.provider == "openrouter" and cfg.defuser.manual_pdf is None
-    assert cfg.expert.model == "claude-fable-5"
+    assert cfg.expert.model == "claude-haiku-4"
     assert cfg.expert.manual_pdf == Path("assets/manual.pdf")
 ```
 
