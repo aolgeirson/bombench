@@ -109,3 +109,18 @@ def test_no_consecutive_user_messages_after_capped_turn(tmp_path, game):
     roles = [m["role"] for m in agent.history]
     assert all(a != b for a, b in zip(roles, roles[1:]))
     log.close()
+
+
+def test_calls_after_terminal_tool_are_skipped(tmp_path, game):
+    agent, log = make_defuser(tmp_path, game, [
+        Completion(tool_calls=[
+            ToolCall("c1", "send_message", {"text": "checking in"}),
+            ToolCall("c2", "act", {"module_id": 1, "command": "cut 3"}),
+        ]),
+    ])
+    outcome = agent.take_turn(None, round=1)
+    assert outcome == TurnOutcome("message", "checking in")
+    assert game.observe()["state"] == "active"  # act was not executed
+    results = [p for m in agent.history for p in m["content"] if p["type"] == "tool_result"]
+    assert results[1]["content"] == "skipped: turn already ended"
+    log.close()

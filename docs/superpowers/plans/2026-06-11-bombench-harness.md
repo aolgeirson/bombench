@@ -1490,6 +1490,37 @@ def test_no_consecutive_user_messages_after_capped_turn(tmp_path, game):
 
 Expected test count for the task becomes 7 passed.
 
+5. (Second review round) Once `outcome` is set inside the tool-call loop, later calls in the same completion must NOT execute — but each still gets a synthetic tool_result so provider APIs see a result for every call:
+
+```python
+            for call in completion.tool_calls:
+                if outcome:
+                    results.append({"type": "tool_result", "tool_call_id": call.id,
+                                    "content": "skipped: turn already ended"})
+                    continue
+                ...
+```
+
+   With test (8th):
+
+```python
+def test_calls_after_terminal_tool_are_skipped(tmp_path, game):
+    agent, log = make_defuser(tmp_path, game, [
+        Completion(tool_calls=[
+            ToolCall("c1", "send_message", {"text": "checking in"}),
+            ToolCall("c2", "act", {"module_id": 1, "command": "cut 3"}),
+        ]),
+    ])
+    outcome = agent.take_turn(None, round=1)
+    assert outcome == TurnOutcome("message", "checking in")
+    assert game.observe()["state"] == "active"  # act was not executed
+    results = [p for m in agent.history for p in m["content"] if p["type"] == "tool_result"]
+    assert results[1]["content"] == "skipped: turn already ended"
+    log.close()
+```
+
+Expected test count for the task becomes 8 passed.
+
 ---
 
 ### Task 11: Orchestrator

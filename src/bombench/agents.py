@@ -124,6 +124,10 @@ class DefuserAgent(BaseAgent):
             results: list[dict] = []
             outcome: TurnOutcome | None = None
             for call in completion.tool_calls:
+                if outcome:
+                    results.append({"type": "tool_result", "tool_call_id": call.id,
+                                    "content": "skipped: turn already ended"})
+                    continue
                 if call.name == "send_message":
                     outcome = TurnOutcome("message", call.args["text"])
                     results.append({"type": "tool_result", "tool_call_id": call.id,
