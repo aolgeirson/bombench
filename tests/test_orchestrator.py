@@ -51,8 +51,25 @@ def test_full_session_defused(tmp_path):
     assert events[0].data["modules"] == 1
     messages = [e for e in events if e.type == "message"]
     assert [m.data["sender"] for m in messages] == ["defuser", "expert"]
+    assert [m.data["recipient"] for m in messages] == ["expert", "defuser"]
     assert any(e.type == "game_event" and e.data["event"] == "bomb_defused" for e in events)
     assert events[-1].data["reason"] == "defused"
+
+
+def test_full_session_exploded(tmp_path):
+    reason, events = run_session(
+        tmp_path,
+        defuser_completions=[
+            Completion(tool_calls=[ToolCall("c1", "act", {"module_id": 1, "command": "cut 1"})]),
+            Completion(tool_calls=[ToolCall("c2", "act", {"module_id": 1, "command": "cut 2"})]),
+            Completion(tool_calls=[ToolCall("c3", "act", {"module_id": 1, "command": "cut 4"})]),
+        ],
+        expert_completions=[],
+    )
+    assert reason == "exploded"
+    assert events[-1].data["reason"] == "exploded"
+    assert events[-1].round == 1
+    assert any(e.type == "game_event" and e.data["event"] == "bomb_exploded" for e in events)
 
 
 def test_end_session_respected(tmp_path):
@@ -79,3 +96,4 @@ def test_round_cap(tmp_path):
     )
     assert reason == "capped"
     assert events[-1].data["reason"] == "capped"
+    assert events[-1].round == 2
