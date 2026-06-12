@@ -23,6 +23,8 @@ def score_run(run_dir: Path) -> dict:
     events = EventLog.read(run_dir / "events.jsonl")
     total = next(e.data["modules"] for e in events if e.type == "run_start")
     end = next(e.data["reason"] for e in events if e.type == "session_end")
+    # action_result is the canonical strike source; "strike" game_event
+    # rows are informational and must not be counted (double-count risk).
     strikes = sum(1 for e in events
                   if e.type == "action_result" and e.data["result"] == "strike")
     solved = sum(1 for e in events
@@ -30,7 +32,8 @@ def score_run(run_dir: Path) -> dict:
     if end == "defused":
         score = DEFUSED_BASE - DEFUSED_STRIKE_PENALTY * strikes
     else:
-        score = solved / total * FAILED_MAX - FAILED_STRIKE_PENALTY * strikes
+        progress = solved / total if total else 0.0
+        score = progress * FAILED_MAX - FAILED_STRIKE_PENALTY * strikes
     return {"score": score, "end": end, "strikes": strikes,
             "solved_modules": solved, "total_modules": total}
 

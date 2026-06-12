@@ -49,7 +49,6 @@ def execute_run(
         manual_pdf=config.expert.manual_pdf,
     )
     try:
-        # QUESTION: Why not explicitly catch orchestrator errors here?
         Orchestrator(game, defuser, expert, log, config).run()
     finally:
         transcripts = run_dir / "transcripts"
@@ -59,6 +58,9 @@ def execute_run(
                 json.dumps(agent.history, indent=2), encoding="utf-8"
             )
         try:
+            # A close failure propagates: per the spec, infrastructure
+            # failures abort the run unscored rather than score a
+            # possibly-truncated log.
             log.close()
         finally:
             game.close()
