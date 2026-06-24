@@ -45,6 +45,9 @@ class GameClient:
     def act(self, module_id: int, command: str) -> dict[str, Any]:
         return self.request("act", module_id=module_id, command=command)
 
+    def start_mission(self, spec: str) -> dict[str, Any]:
+        return self.request("start_mission", spec=spec)
+
     def set_timer(self, running: bool) -> None:
         self.request("timer", running=running)
 

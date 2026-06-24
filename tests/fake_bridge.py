@@ -58,6 +58,10 @@ class FakeBomb:
             self.state = "exploded"
         return result("strike")
 
+    def start_mission(self, spec: str) -> dict[str, Any]:
+        return {"modules": [{"id": 1, "type": "wires", "face": "front",
+                             "position": [0, 0], "solved": self.solved}]}
+
 
 class FakeBridgeServer:
     """Serves one FakeBomb on an ephemeral localhost port; handles one connection."""
@@ -98,6 +102,8 @@ class FakeBridgeServer:
                 data = {"running": self.bomb.timer_running}
             elif req["type"] == "status":
                 data = {"state": self.bomb.state, "strikes": self.bomb.strikes}
+            elif req["type"] == "start_mission":
+                data = self.bomb.start_mission(req["spec"])
             else:
                 return events, {"id": req["id"], "ok": False,
                                 "error": f"unknown type: {req['type']}"}

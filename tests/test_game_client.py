@@ -40,3 +40,9 @@ def test_set_timer_round_trips(client):
 def test_bridge_error_raises(client):
     with pytest.raises(GameError):
         client.request("dance")
+
+
+def test_start_mission_returns_composition(client):
+    data = client.start_mission("1*Wires time:5:00")
+    assert [m["type"] for m in data["modules"]] == ["wires"]
+    assert data["modules"][0]["id"] == 1
