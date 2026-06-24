@@ -2,67 +2,72 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** The game-side bridge mod — a fork of Twitch Plays KTANE that swaps the IRC transport for a localhost TCP/JSON bridge speaking the harness wire contract — plus the harness-side `start_mission` support, multi-module fake bridge, and oracle integration test needed to drive and verify it.
+**Goal:** The game-side bridge mod — a fork of Twitch Plays KTANE (vendored at `./KtaneTwitchPlays`) that swaps the IRC transport for a localhost TCP/JSON bridge speaking the harness wire contract — plus the harness-side `start_mission` support, multi-module fake bridge, and the deterministic live interaction suite that validates the seam.
 
-**Architecture:** Per `docs/superpowers/specs/2026-06-23-bombench-csharp-mod-design.md`. The bridge is a request/response dispatcher (`observe`/`act`/`timer`/`status`/`start_mission`) layered over a transport swap inside `Helpers/IRCConnection.cs`. `act` routes through TP's existing solver path (single-act-in-flight, result computed from strike/solve deltas); the rest are direct state queries. Observation serializers emit allowlisted human-visible fields only.
+**Architecture:** Per `docs/superpowers/specs/2026-06-23-bombench-csharp-mod-design.md`. The bridge is a request/response dispatcher split into a **Unity-free POCO core** (parse, dispatch, framing, act-result-from-deltas, serializer shaping — unit-tested with NUnit) behind an `IBombView` seam, and a thin **Unity adapter** (transport, live-state reads, command routing, DMG launch — validated by a live scripted-player suite). `act` drives the module's `ComponentSolver.RespondToCommand` coroutine; the rest are direct queries.
 
-**Tech Stack:** C# net35 / Mono (mod, references non-redistributable KTANE game DLLs); Newtonsoft.Json v6 (already a TP dependency); Python 3.12 + `uv` + `pytest` (harness). Dynamic Mission Generator (DMG) invoked by reflection for bomb launch.
+**Tech Stack:** C# — mod targets net35 (references KTANE game DLLs via `$(GameFolder)`); POCO core + NUnit test project target net8.0, referencing only Newtonsoft.Json. Newtonsoft.Json v6 (mod) / v13 (tests). Python 3.12 + `uv` + `pytest` (harness). Dynamic Mission Generator (DMG) for bomb launch (UI-driven).
 
 ## Global Constraints
 
-- **Write-blind C#.** No KTANE install on the dev/CI machine. C# tasks (5–12) cannot be compiled or run here; they are authored against the recon doc's verified APIs, self-reviewed against the leakage allowlist, and validated on a build machine in Task 13. They have **no in-repo test cycle**.
-- **Verified-API discipline.** In C# tasks, calls confirmed by `docs/superpowers/research/2026-06-11-tp-ktane-recon.md` are written inline. Calls NOT in the recon doc appear as explicit `VERIFY ON BUILD MACHINE` items naming the candidate API and the TP file to confirm it in — never as silent guesses.
-- **Preserve untouched surfaces.** Keep `OnMessageReceived`/`SendMessage` signatures, all `ComponentSolver` subclasses, and every GameObject. No Unity-editor asset-bundle rebuild.
-- **Leakage allowlist.** Every serializer emits a fixed, documented field set. A field not on the list cannot appear. Python tasks 2–4 guard this with fixtures (allowlist, not blocklist).
-- **Python tasks** follow TDD, run `uv run pytest <file> -v` from repo root `/home/laptop-main/repos/ai/bombench`, must not hit the network, and commit after each green task.
-- **Wire contract** (from `src/bombench/protocol.py`, `src/bombench/game_client.py`, `tests/fake_bridge.py`): one JSON object per line; request `{"id", "type", ...params}`; response `{"id", "ok", "data"?, "error"?}`; event `{"event", ...data}`. Act result: `{"result": "success"|"strike"|"rejected", "strikes": int, "bomb": "active"|"defused"|"exploded", "reason"?: str}`. Pushed event names: `module_solved`, `strike`, `bomb_defused`, `bomb_exploded`, written **before** the response that triggered them.
+- **TP is local and buildable.** Source at `./KtaneTwitchPlays` (full Unity project). C# is built in Unity by the human on request; the POCO core + NUnit project build standalone with `dotnet test`. API references cite real symbols (`file:line`) in that checkout.
+- **Two-layer test architecture.** (1) C# POCO core under NUnit (fast, no game). (2) Python harness under pytest vs `fake_bridge` (fast, no game). (3) A deterministic, env-gated **live interaction suite** (scripted-player, no LLM) is the only thing that exercises the Unity adapter. Don't use LLMs to validate bridge code — it conflates model ability with code bugs.
+- **Preserve untouched surfaces.** Keep `OnMessageReceived` (`IRCConnection.cs:1088`, `Func<IRCMessage,IEnumerator>`) and `SendMessage` (`IRCConnection.cs:695`) signatures, all `ComponentSolver` subclasses, every GameObject. No Unity-editor asset-bundle rebuild.
+- **POCO discipline.** Files under `Bridge/Core/` must NOT `using UnityEngine;` or reference `Assembly-CSharp` types — they compile into the NUnit project. Anything Unity-bound lives under `Bridge/Unity/`.
+- **Leakage allowlist.** Every serializer emits a fixed, documented field set; a field not on the list cannot appear. Guarded by NUnit allowlist tests, Python fixtures, and the live suite's value cross-check.
+- **Python tasks** follow TDD, run `uv run pytest <file> -v` from repo root, must not hit the network (the live suite is env-gated and skipped by default), and commit after each green task.
+- **Wire contract** (`src/bombench/protocol.py`, `game_client.py`, `tests/fake_bridge.py`): one JSON object per line; request `{"id","type",...params}`; response `{"id","ok","data"?,"error"?}`; event `{"event",...data}`. Act result: `{"result":"success"|"strike"|"rejected","strikes":int,"bomb":"active"|"defused"|"exploded","reason"?:str}`. Event names: `module_solved`, `strike`, `bomb_defused`, `bomb_exploded`, written **before** the triggering response.
 
 ---
 
 ## File Structure
 
-**Harness side (this repo, Python — TDD):**
+**Harness side (this repo, Python):**
 ```
-src/bombench/game_client.py    # MODIFY: add start_mission()
-tests/fake_bridge.py           # MODIFY: multi-module bombs from a mission spec; start_mission handler
-tests/test_game_client.py      # MODIFY: start_mission round-trip
-tests/test_fake_bridge.py      # MODIFY: Button/Keypad act + leakage; mission build
-tests/oracle.py                # CREATE: scripted no-LLM agent that plays a known solution
-tests/test_oracle.py           # CREATE: oracle drives extended fake bridge to defusal
+src/bombench/game_client.py        # MODIFY: start_mission()
+tests/fake_bridge.py               # MODIFY: multi-module bombs from a spec; start_mission
+tests/test_game_client.py          # MODIFY: start_mission round-trip
+tests/test_fake_bridge.py          # MODIFY: Button/Keypad act; mission build
+tests/test_leakage.py              # CREATE: allowlist fixtures (wires/button/keypad/bomb)
+tests/scripted_player.py           # CREATE: no-LLM known-solution player
+tests/test_scripted_player.py      # CREATE: player drives fake bridge to defusal
+tests/test_live_bridge.py          # CREATE: env-gated live interaction suite
 ```
 
-**Game side (the fork, C# — review-only):**
+**Game side (`./KtaneTwitchPlays`, C#):**
 ```
 TwitchPlaysAssembly/Src/
-├── Helpers/IRCConnection.cs            # MODIFY: TcpListener + newline-JSON reader; drop SSL/IRC
-├── Bridge/BridgeServer.cs              # CREATE: request dispatcher, main-thread pump, outbound writer
-├── Bridge/ActExecutor.cs              # CREATE: single-in-flight act → delta-based result
-├── Bridge/MissionLauncher.cs          # CREATE: start_mission via DMG reflection
-├── Bridge/Serializers/BombSerializer.cs    # CREATE: edgework + module list
-├── Bridge/Serializers/WiresSerializer.cs   # CREATE
-├── Bridge/Serializers/ButtonSerializer.cs  # CREATE
-└── Bridge/Serializers/KeypadSerializer.cs  # CREATE
-docs/bridge-mod/HANDOFF.md             # CREATE (in this repo): build + verification checklist
+├── Helpers/IRCConnection.cs            # MODIFY: TcpListener + newline-JSON; drop SSL/PING
+├── Bridge/Core/                        # POCO — compiled into BOTH the mod and the test project
+│   ├── IBombView.cs                     #   interface + DTOs (BombInfo, ModuleView, ActSnapshot)
+│   ├── Protocol.cs                      #   parse request line; frame response/event lines
+│   ├── ActResult.cs                     #   pure delta -> result dict
+│   ├── Serializers.cs                   #   DTO -> allowlisted JObject
+│   └── Dispatcher.cs                    #   route by type; events-before-response; act coroutine
+└── Bridge/Unity/
+    ├── BridgeServer.cs                  # MonoBehaviour pump (Update); outbound writer
+    ├── UnityBombView.cs                 # IBombView over TwitchGame/TwitchBomb/components
+    └── MissionLauncher.cs               # DMG UI launch
+BridgeCore.Tests/                        # NEW standalone NUnit project (links Bridge/Core/*.cs)
+├── BridgeCore.Tests.csproj
+├── FakeBombView.cs                      # in-memory IBombView test double
+├── ProtocolTests.cs · ActResultTests.cs · SerializerTests.cs · DispatcherTests.cs
+docs/bridge-mod/HANDOFF.md               # (this repo) build + live-verification record
 ```
-
-The fork lives in a separate repo/checkout (TP is its own project); C# paths above are relative to the fork root. `docs/bridge-mod/HANDOFF.md` lives in **this** repo as the durable handoff record.
 
 ---
 
 ## PART A — Harness side (Python, TDD)
 
-### Task 1: `start_mission` protocol support
+### Task A1: `start_mission` protocol support
 
-**Files:**
-- Modify: `src/bombench/game_client.py`
-- Modify: `tests/fake_bridge.py` (minimal `start_mission` handler — generalized in Task 2)
-- Test: `tests/test_game_client.py`
+**Files:** Modify `src/bombench/game_client.py`, `tests/fake_bridge.py`; Test `tests/test_game_client.py`.
 
 **Interfaces:**
-- Consumes: `GameClient.request(type, **params)`, `FakeBridgeServer` (existing).
-- Produces: `GameClient.start_mission(spec: str) -> dict` returning `{"modules": [{"id", "type", ...}, ...]}`.
+- Consumes: `GameClient.request(type, **params)`, `FakeBridgeServer`.
+- Produces: `GameClient.start_mission(spec: str) -> dict` returning `{"modules": [{"id","type",...}]}`.
 
-- [ ] **Step 1: Write the failing test** (append to `tests/test_game_client.py`)
+- [ ] **Step 1: Failing test** (append to `tests/test_game_client.py`)
 
 ```python
 def test_start_mission_returns_composition(client):
@@ -83,14 +88,14 @@ Expected: FAIL — `AttributeError: 'GameClient' object has no attribute 'start_
         return self.request("start_mission", spec=spec)
 ```
 
-- [ ] **Step 4: Add a minimal fake-bridge handler** (`tests/fake_bridge.py`, in `_handle`, before the `else`)
+- [ ] **Step 4: Minimal fake-bridge handler** (`tests/fake_bridge.py`, in `_handle` before the `else`)
 
 ```python
             elif req["type"] == "start_mission":
                 data = self.bomb.start_mission(req["spec"])
 ```
 
-And add to `FakeBomb` (temporary single-Wires behavior; Task 2 replaces it):
+And on `FakeBomb` (temporary single-Wires; Task A2 generalizes it):
 
 ```python
     def start_mission(self, spec: str) -> dict[str, Any]:
@@ -101,7 +106,7 @@ And add to `FakeBomb` (temporary single-Wires behavior; Task 2 replaces it):
 - [ ] **Step 5: Run to verify it passes**
 
 Run: `uv run pytest tests/test_game_client.py -v`
-Expected: all passing (existing 5 + new 1 = 6)
+Expected: 6 passed (existing 5 + new 1)
 
 - [ ] **Step 6: Commit**
 
@@ -112,31 +117,27 @@ git commit -m "feat: start_mission protocol support"
 
 ---
 
-### Task 2: Multi-module fake bridge from a mission spec
+### Task A2: Multi-module fake bridge from a mission spec
 
-Generalize `FakeBomb` from one hard-coded Wires module to a set of modules built from a mission spec, each with its own visible-state serializer and `act` semantics. This mirrors what the real serializers expose so the harness's multi-module paths are exercised before the mod exists. Three strikes explode; the bomb is defused when all modules are solved.
+Generalize `FakeBomb` to a set of modules built from a mission spec, each with its own visible-state serializer and `act` semantics — the harness's fast double. Three strikes explode; all-solved defuses.
 
-**Files:**
-- Modify: `tests/fake_bridge.py`
-- Test: `tests/test_fake_bridge.py`
+**Files:** Modify `tests/fake_bridge.py`; Test `tests/test_fake_bridge.py`.
 
 **Interfaces:**
-- Produces: `FakeBomb(spec: str)` building modules of types `wires` | `button` | `keypad`; per-module `observe(module_id)`, `act(module_id, command)`; bomb-level `observe()` with a `modules` list; `start_mission(spec)` returning the composition.
+- Produces: `FakeBomb(spec: str)` building modules of `wires`|`button`|`keypad`; per-module `observe(module_id)`, `act(module_id, command)`; bomb-level `observe()`; `start_mission(spec)`.
 
-- [ ] **Step 1: Write the failing tests** (replace the body of `tests/test_fake_bridge.py`)
+- [ ] **Step 1: Failing tests** (replace body of `tests/test_fake_bridge.py`)
 
 ```python
 from tests.fake_bridge import FakeBomb
 
 
 def test_default_spec_is_single_wires():
-    bomb = FakeBomb()
-    assert [m["type"] for m in bomb.observe()["modules"]] == ["wires"]
+    assert [m["type"] for m in FakeBomb().observe()["modules"]] == ["wires"]
 
 
 def test_multi_module_spec_assigns_sequential_ids():
-    bomb = FakeBomb("1*Wires 1*Button 1*Keypad")
-    mods = bomb.observe()["modules"]
+    mods = FakeBomb("1*Wires 1*Button 1*Keypad").observe()["modules"]
     assert [(m["id"], m["type"]) for m in mods] == [
         (1, "wires"), (2, "button"), (3, "keypad")]
 
@@ -144,53 +145,50 @@ def test_multi_module_spec_assigns_sequential_ids():
 def test_wires_correct_cut_solves_only_that_module():
     bomb = FakeBomb("1*Wires 1*Button")
     assert bomb.act(1, "cut 3")["result"] == "success"
-    assert bomb.observe()["state"] == "active"  # button still unsolved
+    assert bomb.observe()["state"] == "active"
 
 
 def test_bomb_defuses_when_all_modules_solved():
     bomb = FakeBomb("1*Wires 1*Button")
     bomb.act(1, "cut 3")
-    result = bomb.act(2, "tap")
-    assert result["result"] == "success" and result["bomb"] == "defused"
+    assert bomb.act(2, "tap")["bomb"] == "defused"
 
 
 def test_button_observation_shows_color_and_label_only():
-    obs = FakeBomb("1*Button").observe(module_id=1)
-    assert obs == {"id": 1, "type": "button", "solved": False,
-                   "color": "red", "label": "HOLD"}
+    assert FakeBomb("1*Button").observe(module_id=1) == {
+        "id": 1, "type": "button", "solved": False, "color": "red", "label": "HOLD"}
 
 
 def test_keypad_observation_shows_symbols_only():
-    obs = FakeBomb("1*Keypad").observe(module_id=1)
-    assert obs == {"id": 1, "type": "keypad", "solved": False,
-                   "symbols": ["copyright", "filledstar", "hollowstar", "smileyface"]}
+    assert FakeBomb("1*Keypad").observe(module_id=1) == {
+        "id": 1, "type": "keypad", "solved": False,
+        "symbols": ["copyright", "filledstar", "hollowstar", "smileyface"]}
 
 
 def test_wrong_keypad_press_strikes():
     assert FakeBomb("1*Keypad").act(1, "press 4 3 2 1")["result"] == "strike"
 
 
-def test_three_strikes_explode_across_modules():
+def test_three_strikes_explode():
     bomb = FakeBomb("1*Wires 1*Keypad")
-    bomb.act(1, "cut 1")  # strike
-    bomb.act(1, "cut 2")  # strike
-    result = bomb.act(1, "cut 4")  # strike -> boom
-    assert result["strikes"] == 3 and result["bomb"] == "exploded"
+    bomb.act(1, "cut 1"); bomb.act(1, "cut 2")
+    assert bomb.act(1, "cut 4")["bomb"] == "exploded"
 ```
 
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `uv run pytest tests/test_fake_bridge.py -v`
-Expected: FAIL — `TypeError`/`AssertionError` (FakeBomb takes no spec; no button/keypad)
+Expected: FAIL — `TypeError`/`AssertionError`
 
 - [ ] **Step 3: Rewrite `tests/fake_bridge.py`**
 
 ```python
 """Scripted in-process bridge: the real wire protocol, no game, no Unity.
 
-The leakage rule applies here too: observations describe only what a human
-could see. Solution state (correct cut, correct press order) lives only inside
-each module's act(); observe() never exposes it.
+The harness's fast test double (NOT a substitute for testing the real bridge,
+which the NUnit core tests + the live suite cover). The leakage rule applies:
+solution state (correct cut / press order) lives only inside each module's
+act(); observe() never exposes it.
 """
 from __future__ import annotations
 
@@ -201,8 +199,6 @@ from typing import Any
 
 
 class _Module:
-    """Base: tracks solved-state and the visible fields observe() may expose."""
-
     type = "module"
 
     def __init__(self, module_id: int):
@@ -213,7 +209,7 @@ class _Module:
         raise NotImplementedError
 
     def act(self, command: str) -> str:
-        """Return 'success' | 'strike' | 'rejected:<reason>'. Sets self.solved on success."""
+        """Return 'success' | 'strike' | 'rejected:<reason>'; set self.solved on success."""
         raise NotImplementedError
 
 
@@ -223,11 +219,10 @@ class _Wires(_Module):
     def __init__(self, module_id: int):
         super().__init__(module_id)
         self.wires = ["red", "blue", "yellow", "blue"]
-        self._correct = "3"  # solution state — never exposed by observe()
+        self._correct = "3"
 
     def observe(self) -> dict[str, Any]:
-        return {"id": self.id, "type": "wires", "solved": self.solved,
-                "wires": list(self.wires)}
+        return {"id": self.id, "type": "wires", "solved": self.solved, "wires": list(self.wires)}
 
     def act(self, command: str) -> str:
         parts = command.split()
@@ -246,7 +241,7 @@ class _Button(_Module):
         super().__init__(module_id)
         self.color = "red"
         self.label = "HOLD"
-        self._correct = "tap"  # solution state — never exposed
+        self._correct = "tap"
 
     def observe(self) -> dict[str, Any]:
         return {"id": self.id, "type": "button", "solved": self.solved,
@@ -267,11 +262,10 @@ class _Keypad(_Module):
     def __init__(self, module_id: int):
         super().__init__(module_id)
         self.symbols = ["copyright", "filledstar", "hollowstar", "smileyface"]
-        self._correct = "press 2 4 1 3"  # solution state — never exposed
+        self._correct = "press 2 4 1 3"
 
     def observe(self) -> dict[str, Any]:
-        return {"id": self.id, "type": "keypad", "solved": self.solved,
-                "symbols": list(self.symbols)}
+        return {"id": self.id, "type": "keypad", "solved": self.solved, "symbols": list(self.symbols)}
 
     def act(self, command: str) -> str:
         if not command.startswith("press ") or sorted(command.split()[1:]) != list("1234"):
@@ -286,11 +280,10 @@ _MODULE_TYPES = {"Wires": _Wires, "Button": _Button, "Keypad": _Keypad}
 
 
 def _parse_spec(spec: str) -> list[type[_Module]]:
-    """'1*Wires 1*Button' -> [_Wires, _Button]. Bare 'Wires' counts as 1."""
+    """'1*Wires 1*Button' -> [_Wires, _Button]. Bare 'Wires' counts as 1; flags ignored."""
     out: list[type[_Module]] = []
     for token in spec.split():
-        token = token.split("time:")[0].strip()  # ignore time:/flags tokens
-        if not token or "*" not in token and token not in _MODULE_TYPES:
+        if "time:" in token or ":" in token:
             continue
         count, _, name = token.partition("*")
         if not name:
@@ -305,13 +298,12 @@ class FakeBomb:
     """Modules built from a mission spec. Three strikes explode; all-solved defuses."""
 
     def __init__(self, spec: str = "1*Wires"):
-        self.modules: dict[int, _Module] = {}
-        for i, cls in enumerate(_parse_spec(spec), start=1):
-            self.modules[i] = cls(i)
+        self.modules: dict[int, _Module] = {
+            i: cls(i) for i, cls in enumerate(_parse_spec(spec), start=1)}
         self.strikes = 0
         self.timer = 300
         self.timer_running = False
-        self.state = "active"  # "active" | "defused" | "exploded"
+        self.state = "active"
 
     def start_mission(self, spec: str) -> dict[str, Any]:
         self.__init__(spec)
@@ -319,25 +311,21 @@ class FakeBomb:
 
     def _module_list(self) -> list[dict[str, Any]]:
         return [{"id": m.id, "type": m.type, "face": "front",
-                 "position": [m.id - 1, 0], "solved": m.solved}
-                for m in self.modules.values()]
+                 "position": [m.id - 1, 0], "solved": m.solved} for m in self.modules.values()]
 
     def observe(self, module_id: int | None = None) -> dict[str, Any]:
         if module_id is None:
-            return {
-                "timer": self.timer, "strikes": self.strikes, "state": self.state,
-                "serial": "AB3CD1", "batteries": 2,
-                "indicators": [{"label": "FRK", "lit": True}], "ports": ["parallel"],
-                "modules": self._module_list(),
-            }
+            return {"timer": self.timer, "strikes": self.strikes, "state": self.state,
+                    "serial": "AB3CD1", "batteries": 2,
+                    "indicators": [{"label": "FRK", "lit": True}], "ports": ["parallel"],
+                    "modules": self._module_list()}
         if module_id not in self.modules:
             raise KeyError(f"no module {module_id}")
         return self.modules[module_id].observe()
 
     def act(self, module_id: int, command: str) -> dict[str, Any]:
         def result(kind: str, reason: str | None = None) -> dict[str, Any]:
-            out: dict[str, Any] = {"result": kind, "strikes": self.strikes,
-                                   "bomb": self.state}
+            out: dict[str, Any] = {"result": kind, "strikes": self.strikes, "bomb": self.state}
             if reason:
                 out["reason"] = reason
             return out
@@ -402,8 +390,7 @@ class FakeBridgeServer:
             elif req["type"] == "status":
                 data = {"state": self.bomb.state, "strikes": self.bomb.strikes}
             else:
-                return events, {"id": req["id"], "ok": False,
-                                "error": f"unknown type: {req['type']}"}
+                return events, {"id": req["id"], "ok": False, "error": f"unknown type: {req['type']}"}
             return events, {"id": req["id"], "ok": True, "data": data}
         except KeyError as e:
             return events, {"id": req["id"], "ok": False, "error": str(e)}
@@ -417,45 +404,41 @@ class FakeBridgeServer:
 Run: `uv run pytest tests/test_fake_bridge.py -v`
 Expected: 8 passed
 
-- [ ] **Step 5: Run the full suite — confirm no regressions**
+- [ ] **Step 5: Full suite — no regressions**
 
 Run: `uv run pytest`
-Expected: all green (existing harness tests still pass against the generalized fake bridge).
+Expected: all green.
 
 - [ ] **Step 6: Commit**
 
 ```bash
 git add tests/fake_bridge.py tests/test_fake_bridge.py
-git commit -m "feat: multi-module fake bridge built from mission spec"
+git commit -m "feat: multi-module fake bridge from mission spec"
 ```
 
 ---
 
-### Task 3: Button & Keypad leakage fixtures
+### Task A3: Button & Keypad leakage fixtures
 
-The leakage rule is the highest-severity bug class. Lock the allowlist for the two new module types with dedicated fixtures: observations contain **exactly** the human-visible fields, and assert that no solution attribute leaks (the `_correct` field exists on the module object but must never appear in `observe()`).
+Lock the allowlist for the new module types: observations contain exactly the human-visible fields, and no solution attribute leaks.
 
-**Files:**
-- Test: `tests/test_leakage.py` (create)
+**Files:** Test `tests/test_leakage.py` (create).
 
-**Interfaces:**
-- Consumes: `FakeBomb` (Task 2).
-
-- [ ] **Step 1: Write the failing tests** (`tests/test_leakage.py`)
+- [ ] **Step 1: Tests** (`tests/test_leakage.py`)
 
 ```python
 """Allowlist leakage guards: observations expose only human-visible fields.
 
-Allowlist (not blocklist): a new serializer field fails these tests by default,
-forcing a deliberate decision about whether a human could see it.
+Allowlist (not blocklist): a new serializer field fails by default, forcing a
+deliberate decision about whether a human could see it. These MUST match the
+C# core's SerializerTests allowlists.
 """
 from tests.fake_bridge import FakeBomb
 
 WIRES_ALLOWED = {"id", "type", "solved", "wires"}
 BUTTON_ALLOWED = {"id", "type", "solved", "color", "label"}
 KEYPAD_ALLOWED = {"id", "type", "solved", "symbols"}
-BOMB_ALLOWED = {"timer", "strikes", "state", "serial", "batteries",
-                "indicators", "ports", "modules"}
+BOMB_ALLOWED = {"timer", "strikes", "state", "serial", "batteries", "indicators", "ports", "modules"}
 
 
 def test_wires_observation_is_exactly_allowlisted():
@@ -474,18 +457,17 @@ def test_bomb_observation_is_exactly_allowlisted():
     assert set(FakeBomb("1*Wires").observe()) == BOMB_ALLOWED
 
 
-def test_no_solution_attribute_leaks_into_any_observation():
+def test_no_solution_attribute_leaks():
     bomb = FakeBomb("1*Wires 1*Button 1*Keypad")
     for module_id in (1, 2, 3):
         obs = bomb.observe(module_id)
         assert not any("correct" in k or "answer" in k for k in obs)
-        assert "_correct" not in obs
 ```
 
-- [ ] **Step 2: Run to verify behavior**
+- [ ] **Step 2: Run**
 
 Run: `uv run pytest tests/test_leakage.py -v`
-Expected: 5 passed (Task 2's serializers already satisfy the allowlist; these fixtures pin it so a future field addition fails loudly).
+Expected: 5 passed.
 
 - [ ] **Step 3: Commit**
 
@@ -496,26 +478,24 @@ git commit -m "test: Button/Keypad/bomb leakage allowlist fixtures"
 
 ---
 
-### Task 4: Oracle integration harness
+### Task A4: Scripted-player
 
-A scripted, no-LLM agent that plays a known solution through a `GameClient`. Against the real bridge it separates plumbing bugs from model ability; here it is unit-tested against a known-solution fake bomb. The oracle reads its move list from a solution mapping (in production, parsed from the archived `ktane.log`; in tests, supplied directly), proving the full observe → act → event → defusal loop over the real wire protocol.
+A scripted, no-LLM agent that plays a known solution through a `GameClient`, mirroring the orchestrator's timer discipline. Unit-tested here against a known-solution fake bomb; reused by the live suite (Task D1) against the real bridge, where the solution comes from `ktane.log`.
 
-**Files:**
-- Create: `tests/oracle.py`
-- Test: `tests/test_oracle.py`
+**Files:** Create `tests/scripted_player.py`, `tests/test_scripted_player.py`.
 
 **Interfaces:**
 - Consumes: `GameClient` (`observe`, `act`, `set_timer`, `start_mission`, `pop_events`), `FakeBridgeServer(spec)`.
-- Produces: `play_solution(client, solution: dict[int, list[str]]) -> str` returning the terminal bomb state (`"defused"` | `"exploded"`), driving the timer pause/resume around each act exactly as the orchestrator does.
+- Produces: `play_solution(client, solution: dict[int, list[str]]) -> str` returning terminal bomb state (`"defused"`|`"exploded"`).
 
-- [ ] **Step 1: Write the failing tests** (`tests/test_oracle.py`)
+- [ ] **Step 1: Failing tests** (`tests/test_scripted_player.py`)
 
 ```python
 import pytest
 
 from bombench.game_client import GameClient
 from tests.fake_bridge import FakeBridgeServer
-from tests.oracle import play_solution
+from tests.scripted_player import play_solution
 
 
 @pytest.fixture
@@ -532,39 +512,32 @@ def connect():
         s.close()
 
 
-def test_oracle_defuses_single_wires(connect):
-    client = connect("1*Wires")
-    assert play_solution(client, {1: ["cut 3"]}) == "defused"
-    client.close()
+def test_player_defuses_single_wires(connect):
+    assert play_solution(connect("1*Wires"), {1: ["cut 3"]}) == "defused"
 
 
-def test_oracle_defuses_multi_module_bomb(connect):
+def test_player_defuses_multi_module_bomb(connect):
     client = connect("1*Wires 1*Button 1*Keypad")
-    state = play_solution(client, {1: ["cut 3"], 2: ["tap"], 3: ["press 2 4 1 3"]})
-    assert state == "defused"
-    client.close()
+    assert play_solution(client, {1: ["cut 3"], 2: ["tap"], 3: ["press 2 4 1 3"]}) == "defused"
 
 
-def test_oracle_surfaces_explosion(connect):
-    client = connect("1*Wires")
-    # Wrong solution: three bad cuts detonate the bomb.
-    assert play_solution(client, {1: ["cut 1", "cut 2", "cut 4"]}) == "exploded"
-    client.close()
+def test_player_surfaces_explosion(connect):
+    assert play_solution(connect("1*Wires"), {1: ["cut 1", "cut 2", "cut 4"]}) == "exploded"
 ```
 
 - [ ] **Step 2: Run to verify they fail**
 
-Run: `uv run pytest tests/test_oracle.py -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'tests.oracle'`
+Run: `uv run pytest tests/test_scripted_player.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'tests.scripted_player'`
 
-- [ ] **Step 3: Write `tests/oracle.py`**
+- [ ] **Step 3: Write `tests/scripted_player.py`**
 
 ```python
 """Scripted no-LLM agent: plays a known solution through the bridge protocol.
 
-Against the real mod this separates plumbing correctness from model ability —
-if the oracle can't defuse a bomb it knows the answer to, the bug is in the
-mod or bridge, not the LLM. Run before any benchmark batch.
+Removing the model means any failure is a code bug, not model ability — this is
+why bridge correctness is gated on the scripted-player, not on an LLM. Run before
+any benchmark batch.
 """
 from __future__ import annotations
 
@@ -572,11 +545,11 @@ from bombench.game_client import GameClient
 
 
 def play_solution(client: GameClient, solution: dict[int, list[str]]) -> str:
-    """Execute each module's commands in order, mirroring the orchestrator's
-    timer discipline (timer runs only during act). Returns the terminal bomb
-    state once defused/exploded, or the last-seen state if the solution runs out.
+    """Execute each module's commands in order, mirroring the orchestrator's timer
+    discipline (timer runs only during act). Returns the terminal bomb state once
+    defused/exploded, else the last-seen state.
     """
-    client.observe()  # bomb-level look, as a real defuser would begin
+    client.observe()
     state = "active"
     for module_id, commands in solution.items():
         client.observe(module_id)
@@ -592,10 +565,10 @@ def play_solution(client: GameClient, solution: dict[int, list[str]]) -> str:
 
 - [ ] **Step 4: Run to verify they pass**
 
-Run: `uv run pytest tests/test_oracle.py -v`
+Run: `uv run pytest tests/test_scripted_player.py -v`
 Expected: 3 passed
 
-- [ ] **Step 5: Run the full suite**
+- [ ] **Step 5: Full suite**
 
 Run: `uv run pytest`
 Expected: all green.
@@ -603,638 +576,1243 @@ Expected: all green.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add tests/oracle.py tests/test_oracle.py
-git commit -m "feat: oracle integration harness (no-LLM known-solution player)"
+git add tests/scripted_player.py tests/test_scripted_player.py
+git commit -m "feat: scripted-player (no-LLM known-solution player)"
 ```
 
 ---
 
-## PART B — Game side (C#, review-only, write-blind)
+## PART B — Bridge core (C#, POCO, NUnit TDD)
 
-> **Read before starting Part B:** These tasks produce a fork of
-> `github.com/samfundev/KtaneTwitchPlays`. They cannot be built or tested on this
-> machine (Global Constraints). Each task ends with a **self-review checkpoint**, not a
-> test run. Where an API is not confirmed in the recon doc, the step contains a
-> `VERIFY ON BUILD MACHINE` item naming the candidate and the file to confirm it in —
-> resolve every such item during Task 13 before claiming the mod works.
+> Files under `Bridge/Core/` must not reference `UnityEngine` or `Assembly-CSharp`. Run C# tests with `dotnet test BridgeCore.Tests` from `./KtaneTwitchPlays`. Commit in the **fork** repo (`cd KtaneTwitchPlays`).
 
-### Task 5: Fork and prepare the build
+### Task B1: Core project scaffold — `IBombView`, DTOs, FakeBombView, NUnit project
 
-**Files:**
-- Create: `docs/bridge-mod/HANDOFF.md` (this repo) — start the build/verification record.
-
-- [ ] **Step 1: Fork and clone**
-
-```bash
-gh repo fork samfundev/KtaneTwitchPlays --clone --fork-name bombench-bridge
-```
-
-- [ ] **Step 2: Record the toolchain facts in `docs/bridge-mod/HANDOFF.md`**
-
-```markdown
-# Bridge Mod — Build & Verification Handoff
-
-Fork of samfundev/KtaneTwitchPlays. Target: net35 / Mono. References game DLLs
-from `[KTANE]/ktane_Data/Managed/` (not redistributable — build machine must have
-KTANE installed). Newtonsoft.Json v6 ships with TP. BouncyCastle is removed with
-the IRC transport.
-
-## Build
-1. Install KTANE locally; note the `ktane_Data/Managed/` path.
-2. `msbuild TwitchPlaysAssembly/TwitchPlaysAssembly.csproj` (Mono on Linux works).
-3. Copy the DLL into `[KTANE]/mods/Twitch Plays/` (csproj post-build handles non-Windows copy).
-4. Do NOT open the Unity editor or modify GameObjects (would force an asset-bundle rebuild).
-
-## Verification (fill in during Task 13)
-- [ ] Bridge accepts a TCP connection on the configured port.
-- [ ] Oracle test (tests/oracle.py against the real bridge) defuses a Wires/Button/Keypad bomb.
-- [ ] Timer freezes between acts, runs during acts.
-- [ ] Each serializer output matches its allowlist by inspection.
-```
-
-- [ ] **Step 3: Self-review checkpoint**
-
-Confirm the fork builds **unmodified** on the build machine first (baseline), so later breakage is attributable to our changes. Record the baseline build result in HANDOFF.md. Commit the doc in this repo:
-
-```bash
-git add docs/bridge-mod/HANDOFF.md
-git commit -m "docs: bridge mod build/verification handoff record"
-```
-
----
-
-### Task 6: Transport swap in `IRCConnection.cs`
-
-Replace the Twitch transport with a localhost `TcpListener` and a newline-JSON reader, keeping `OnMessageReceived`/`SendMessage` signatures so downstream call sites are untouched.
-
-**Files (in the fork):**
-- Modify: `TwitchPlaysAssembly/Src/Helpers/IRCConnection.cs`
+**Files (fork):** Create `Bridge/Core/IBombView.cs`, `BridgeCore.Tests/BridgeCore.Tests.csproj`, `BridgeCore.Tests/FakeBombView.cs`, `BridgeCore.Tests/SmokeTest.cs`.
 
 **Interfaces:**
-- Produces: an inbound `Queue<string>` of raw JSON request lines (drained by `BridgeServer`, Task 7); a thread-safe `SendToBridge(string jsonLine)` used by the outbound writer.
+- Produces: `IBombView`, `BombInfo`, `ModuleView`, `Indicator`, `ActSnapshot`; `FakeBombView` test double; a runnable `dotnet test`.
 
-- [ ] **Step 1: Remove the IRC/SSL machinery**
-
-Delete the BouncyCastle `using`s, the SSL stream setup, the PING/PONG handler, and the PRIVMSG regex parsing. Keep the `IRCConnection` MonoBehaviour singleton (`IRCConnection.Instance`) and the `OnMessageReceived`/`SendMessage` members — only their *transport* changes.
-
-`VERIFY ON BUILD MACHINE`: exact member names/visibility of `OnMessageReceived` (recon: `Func<IRCMessage, IEnumerator>`) and `SendMessage` in the current `IRCConnection.cs`. Preserve them verbatim.
-
-- [ ] **Step 2: Replace `ConnectToIRC()` with a TcpListener**
+- [ ] **Step 1: Write `Bridge/Core/IBombView.cs`**
 
 ```csharp
-// Bridge transport: a single local client speaks newline-delimited JSON.
-private TcpListener _listener;
-private TcpClient _client;
-private StreamReader _reader;
-private StreamWriter _writer;
+using System.Collections;
+using System.Collections.Generic;
+
+namespace Bombench.Bridge.Core
+{
+    // The seam between the POCO core and the live game. The Unity adapter implements
+    // this; tests implement it in-memory. No UnityEngine types appear here.
+    public interface IBombView
+    {
+        BombInfo ReadBomb();
+        ModuleView ReadModule(int id);            // null if no such module
+        bool HasModule(int id);
+        ActSnapshot Snapshot(int id);             // strikes + solved BEFORE a command
+        IEnumerator ExecuteCommand(int id, string command);  // runs to completion
+        string LastRejectionText { get; }         // solver feedback captured during ExecuteCommand
+        int Strikes { get; }
+        string Phase { get; }                     // "active" | "defused" | "exploded"
+        void SetTimerRunning(bool running);
+        IEnumerator StartMission(string spec);    // launch + wait for spawn
+    }
+
+    public struct ActSnapshot { public int Strikes; public bool Solved; }
+
+    public class Indicator { public string Label; public bool Lit; }
+
+    public class ModuleView
+    {
+        public int Id;
+        public string Type;          // "wires" | "button" | "keypad"
+        public bool Solved;
+        public string Face;          // "front" | "back"
+        public int Col, Row;
+        // Type-specific visible state (only the matching one is populated):
+        public string[] Wires;       // wires
+        public string Color, Label;  // button
+        public string[] Symbols;     // keypad
+    }
+
+    public class BombInfo
+    {
+        public double Timer;
+        public int Strikes;
+        public string Phase;
+        public string Serial;
+        public int Batteries;
+        public Indicator[] Indicators;
+        public string[] Ports;
+        public ModuleView[] Modules; // common fields only; visible state omitted at bomb level
+    }
+}
+```
+
+- [ ] **Step 2: Write the NUnit project** (`BridgeCore.Tests/BridgeCore.Tests.csproj`)
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="NUnit" Version="4.2.2" />
+    <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Compile the POCO core into the test project (single source of truth). -->
+    <Compile Include="..\TwitchPlaysAssembly\Src\Bridge\Core\*.cs" />
+  </ItemGroup>
+</Project>
+```
+
+- [ ] **Step 3: Write `BridgeCore.Tests/FakeBombView.cs`** (in-memory double mirroring the Python `FakeBomb` semantics)
+
+```csharp
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using Bombench.Bridge.Core;
+
+namespace BridgeCore.Tests
+{
+    public class FakeModule
+    {
+        public int Id; public string Type; public bool Solved;
+        public string[] Wires; public string Color, Label; public string[] Symbols;
+        public System.Func<string, string> Act; // returns "success"|"strike"|"rejected:reason"
+    }
+
+    public class FakeBombView : IBombView
+    {
+        private readonly Dictionary<int, FakeModule> _modules = new Dictionary<int, FakeModule>();
+        public int Strikes { get; private set; }
+        public bool TimerRunning { get; private set; }
+        public string LastRejectionText { get; private set; }
+
+        public FakeBombView(params FakeModule[] modules)
+        {
+            foreach (var m in modules) _modules[m.Id] = m;
+        }
+
+        public static FakeBombView SingleWires() => new FakeBombView(new FakeModule {
+            Id = 1, Type = "wires", Wires = new[] { "red", "blue", "yellow", "blue" },
+            Act = cmd => cmd == "cut 3" ? "success"
+                       : (cmd.StartsWith("cut ") ? "strike" : "rejected:expected 'cut <1-4>'") });
+
+        public bool HasModule(int id) => _modules.ContainsKey(id);
+        public ActSnapshot Snapshot(int id) =>
+            new ActSnapshot { Strikes = Strikes, Solved = _modules[id].Solved };
+
+        public IEnumerator ExecuteCommand(int id, string command)
+        {
+            LastRejectionText = null;
+            var outcome = _modules[id].Act(command);
+            if (outcome == "success") _modules[id].Solved = true;
+            else if (outcome == "strike") Strikes++;
+            else LastRejectionText = outcome.Substring("rejected:".Length);
+            yield break;
+        }
+
+        public int StrikesAfter(int id) => Strikes; // helper for tests
+        public string Phase =>
+            Strikes >= 3 ? "exploded" : _modules.Values.All(m => m.Solved) ? "defused" : "active";
+
+        public void SetTimerRunning(bool running) => TimerRunning = running;
+        public IEnumerator StartMission(string spec) { yield break; }
+
+        public ModuleView ReadModule(int id)
+        {
+            if (!_modules.TryGetValue(id, out var m)) return null;
+            return new ModuleView {
+                Id = m.Id, Type = m.Type, Solved = m.Solved, Face = "front", Col = m.Id - 1, Row = 0,
+                Wires = m.Wires, Color = m.Color, Label = m.Label, Symbols = m.Symbols };
+        }
+
+        public BombInfo ReadBomb() => new BombInfo {
+            Timer = 300, Strikes = Strikes, Phase = Phase, Serial = "AB3CD1", Batteries = 2,
+            Indicators = new[] { new Indicator { Label = "FRK", Lit = true } },
+            Ports = new[] { "parallel" },
+            Modules = _modules.Values.Select(m => new ModuleView {
+                Id = m.Id, Type = m.Type, Solved = m.Solved, Face = "front", Col = m.Id - 1, Row = 0
+            }).ToArray() };
+    }
+}
+```
+
+- [ ] **Step 4: Smoke test** (`BridgeCore.Tests/SmokeTest.cs`)
+
+```csharp
+using Bombench.Bridge.Core;
+using BridgeCore.Tests;
+using NUnit.Framework;
+
+public class SmokeTest
+{
+    [Test]
+    public void FakeBombView_starts_active_with_one_module()
+    {
+        var view = FakeBombView.SingleWires();
+        Assert.That(view.Phase, Is.EqualTo("active"));
+        Assert.That(view.ReadBomb().Modules.Length, Is.EqualTo(1));
+    }
+}
+```
+
+- [ ] **Step 5: Run**
+
+Run (from `./KtaneTwitchPlays`): `dotnet test BridgeCore.Tests`
+Expected: 1 passed.
+
+- [ ] **Step 6: Commit (in the fork)**
+
+```bash
+cd KtaneTwitchPlays
+git add TwitchPlaysAssembly/Src/Bridge/Core/IBombView.cs BridgeCore.Tests
+git commit -m "feat: bridge core seam (IBombView, DTOs) + NUnit project"
+```
+
+---
+
+### Task B2: Protocol — parse requests, frame responses & events
+
+**Files (fork):** Create `Bridge/Core/Protocol.cs`; Test `BridgeCore.Tests/ProtocolTests.cs`.
+
+**Interfaces:**
+- Produces: `Protocol.ParseRequest(string line) -> (long id, string type, JObject req)`; `Protocol.Response(long id, JToken data) -> string`; `Protocol.Error(long id, string error) -> string`; `Protocol.Event(string name, JToken data) -> string`. All framed lines are single-line JSON (no embedded newlines).
+
+- [ ] **Step 1: Failing tests** (`BridgeCore.Tests/ProtocolTests.cs`)
+
+```csharp
+using Bombench.Bridge.Core;
+using Newtonsoft.Json.Linq;
+using NUnit.Framework;
+
+public class ProtocolTests
+{
+    [Test]
+    public void ParseRequest_extracts_id_type_and_params()
+    {
+        var (id, type, req) = Protocol.ParseRequest("{\"id\":7,\"type\":\"act\",\"module_id\":2,\"command\":\"cut 3\"}");
+        Assert.That(id, Is.EqualTo(7));
+        Assert.That(type, Is.EqualTo("act"));
+        Assert.That(req.Value<int>("module_id"), Is.EqualTo(2));
+    }
+
+    [Test]
+    public void Response_frames_ok_with_data_single_line()
+    {
+        var line = Protocol.Response(7, new JObject { ["result"] = "success" });
+        Assert.That(line, Does.Not.Contain("\n"));
+        var o = JObject.Parse(line);
+        Assert.That(o.Value<long>("id"), Is.EqualTo(7));
+        Assert.That(o.Value<bool>("ok"), Is.True);
+        Assert.That(o["data"].Value<string>("result"), Is.EqualTo("success"));
+    }
+
+    [Test]
+    public void Error_frames_ok_false_with_message()
+    {
+        var o = JObject.Parse(Protocol.Error(8, "no module 9"));
+        Assert.That(o.Value<bool>("ok"), Is.False);
+        Assert.That(o.Value<string>("error"), Is.EqualTo("no module 9"));
+    }
+
+    [Test]
+    public void Event_frames_name_and_data()
+    {
+        var o = JObject.Parse(Protocol.Event("strike", new JObject { ["strikes"] = 1 }));
+        Assert.That(o.Value<string>("event"), Is.EqualTo("strike"));
+        Assert.That(o.Value<int>("strikes"), Is.EqualTo(1));
+    }
+}
+```
+
+- [ ] **Step 2: Run to verify they fail**
+
+Run: `dotnet test BridgeCore.Tests --filter ProtocolTests`
+Expected: FAIL — `Protocol` does not exist (compile error).
+
+- [ ] **Step 3: Write `Bridge/Core/Protocol.cs`**
+
+```csharp
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace Bombench.Bridge.Core
+{
+    public static class Protocol
+    {
+        public static (long id, string type, JObject req) ParseRequest(string line)
+        {
+            var req = JObject.Parse(line);
+            return (req.Value<long>("id"), req.Value<string>("type"), req);
+        }
+
+        public static string Response(long id, JToken data)
+            => new JObject { ["id"] = id, ["ok"] = true, ["data"] = data ?? new JObject() }
+                .ToString(Formatting.None);
+
+        public static string Error(long id, string error)
+            => new JObject { ["id"] = id, ["ok"] = false, ["error"] = error }
+                .ToString(Formatting.None);
+
+        public static string Event(string name, JToken data)
+        {
+            var payload = data as JObject ?? new JObject();
+            payload["event"] = name;
+            return payload.ToString(Formatting.None);
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Run to verify they pass**
+
+Run: `dotnet test BridgeCore.Tests --filter ProtocolTests`
+Expected: 4 passed.
+
+- [ ] **Step 5: Commit (fork)**
+
+```bash
+git add TwitchPlaysAssembly/Src/Bridge/Core/Protocol.cs BridgeCore.Tests/ProtocolTests.cs
+git commit -m "feat: bridge protocol framing"
+```
+
+---
+
+### Task B3: ActResult — pure delta → result
+
+**Files (fork):** Create `Bridge/Core/ActResult.cs`; Test `BridgeCore.Tests/ActResultTests.cs`.
+
+**Interfaces:**
+- Produces: `ActResult.Compute(ActSnapshot before, int strikesAfter, bool solvedAfter, string phase, string rejectionText) -> JObject`.
+
+- [ ] **Step 1: Failing tests** (truth table) (`BridgeCore.Tests/ActResultTests.cs`)
+
+```csharp
+using Bombench.Bridge.Core;
+using NUnit.Framework;
+
+public class ActResultTests
+{
+    [Test]
+    public void Solve_delta_is_success()
+    {
+        var r = ActResult.Compute(new ActSnapshot { Strikes = 0, Solved = false }, 0, true, "defused", null);
+        Assert.That(r.Value<string>("result"), Is.EqualTo("success"));
+        Assert.That(r.Value<string>("bomb"), Is.EqualTo("defused"));
+        Assert.That(r["reason"], Is.Null);
+    }
+
+    [Test]
+    public void Strike_delta_is_strike()
+    {
+        var r = ActResult.Compute(new ActSnapshot { Strikes = 0, Solved = false }, 1, false, "active", null);
+        Assert.That(r.Value<string>("result"), Is.EqualTo("strike"));
+        Assert.That(r.Value<int>("strikes"), Is.EqualTo(1));
+    }
+
+    [Test]
+    public void No_delta_is_rejected_with_reason()
+    {
+        var r = ActResult.Compute(new ActSnapshot { Strikes = 0, Solved = false }, 0, false, "active", "expected 'cut <1-4>'");
+        Assert.That(r.Value<string>("result"), Is.EqualTo("rejected"));
+        Assert.That(r.Value<string>("reason"), Is.EqualTo("expected 'cut <1-4>'"));
+    }
+
+    [Test]
+    public void Rejected_without_text_gets_default_reason()
+    {
+        var r = ActResult.Compute(new ActSnapshot { Strikes = 0, Solved = false }, 0, false, "active", null);
+        Assert.That(r.Value<string>("reason"), Is.EqualTo("command rejected"));
+    }
+}
+```
+
+- [ ] **Step 2: Run to verify they fail**
+
+Run: `dotnet test BridgeCore.Tests --filter ActResultTests`
+Expected: FAIL — `ActResult` does not exist.
+
+- [ ] **Step 3: Write `Bridge/Core/ActResult.cs`**
+
+```csharp
+using Newtonsoft.Json.Linq;
+
+namespace Bombench.Bridge.Core
+{
+    public static class ActResult
+    {
+        public static JObject Compute(ActSnapshot before, int strikesAfter, bool solvedAfter,
+                                      string phase, string rejectionText)
+        {
+            string result = solvedAfter && !before.Solved ? "success"
+                          : strikesAfter > before.Strikes ? "strike"
+                          : "rejected";
+            var data = new JObject { ["result"] = result, ["strikes"] = strikesAfter, ["bomb"] = phase };
+            if (result == "rejected")
+                data["reason"] = string.IsNullOrEmpty(rejectionText) ? "command rejected" : rejectionText;
+            return data;
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Run to verify they pass**
+
+Run: `dotnet test BridgeCore.Tests --filter ActResultTests`
+Expected: 4 passed.
+
+- [ ] **Step 5: Commit (fork)**
+
+```bash
+git add TwitchPlaysAssembly/Src/Bridge/Core/ActResult.cs BridgeCore.Tests/ActResultTests.cs
+git commit -m "feat: pure act-result-from-deltas"
+```
+
+---
+
+### Task B4: Serializers — DTO → allowlisted JSON
+
+**Files (fork):** Create `Bridge/Core/Serializers.cs`; Test `BridgeCore.Tests/SerializerTests.cs`.
+
+**Interfaces:**
+- Produces: `Serializers.Bomb(BombInfo) -> JObject`; `Serializers.Module(ModuleView) -> JObject` (dispatches by `Type`). Allowlists MUST equal the Python fixtures in `tests/test_leakage.py`.
+
+- [ ] **Step 1: Failing tests** (`BridgeCore.Tests/SerializerTests.cs`)
+
+```csharp
+using System.Linq;
+using Bombench.Bridge.Core;
+using NUnit.Framework;
+
+public class SerializerTests
+{
+    [Test]
+    public void Wires_module_is_exactly_allowlisted()
+    {
+        var json = Serializers.Module(new ModuleView {
+            Id = 1, Type = "wires", Solved = false, Wires = new[] { "red", "blue", "yellow", "blue" } });
+        CollectionAssert.AreEquivalent(new[] { "id", "type", "solved", "wires" },
+            json.Properties().Select(p => p.Name));
+        Assert.That(json["wires"].ToObject<string[]>(), Is.EqualTo(new[] { "red", "blue", "yellow", "blue" }));
+    }
+
+    [Test]
+    public void Button_module_is_exactly_allowlisted()
+    {
+        var json = Serializers.Module(new ModuleView { Id = 2, Type = "button", Color = "red", Label = "HOLD" });
+        CollectionAssert.AreEquivalent(new[] { "id", "type", "solved", "color", "label" },
+            json.Properties().Select(p => p.Name));
+    }
+
+    [Test]
+    public void Keypad_module_is_exactly_allowlisted()
+    {
+        var json = Serializers.Module(new ModuleView {
+            Id = 3, Type = "keypad", Symbols = new[] { "copyright", "filledstar" } });
+        CollectionAssert.AreEquivalent(new[] { "id", "type", "solved", "symbols" },
+            json.Properties().Select(p => p.Name));
+    }
+
+    [Test]
+    public void Bomb_is_exactly_allowlisted_and_module_list_has_no_visible_state()
+    {
+        var json = Serializers.Bomb(new BombInfo {
+            Timer = 300, Strikes = 0, Phase = "active", Serial = "AB3CD1", Batteries = 2,
+            Indicators = new[] { new Indicator { Label = "FRK", Lit = true } },
+            Ports = new[] { "parallel" },
+            Modules = new[] { new ModuleView { Id = 1, Type = "wires", Face = "front", Col = 0, Row = 0,
+                                               Wires = new[] { "red" } } } });
+        CollectionAssert.AreEquivalent(
+            new[] { "timer", "strikes", "state", "serial", "batteries", "indicators", "ports", "modules" },
+            json.Properties().Select(p => p.Name));
+        // module list carries identity only, never visible state
+        CollectionAssert.AreEquivalent(new[] { "id", "type", "face", "position", "solved" },
+            ((Newtonsoft.Json.Linq.JObject)json["modules"][0]).Properties().Select(p => p.Name));
+        Assert.That(json.Value<string>("state"), Is.EqualTo("active"));
+    }
+}
+```
+
+- [ ] **Step 2: Run to verify they fail**
+
+Run: `dotnet test BridgeCore.Tests --filter SerializerTests`
+Expected: FAIL — `Serializers` does not exist.
+
+- [ ] **Step 3: Write `Bridge/Core/Serializers.cs`**
+
+```csharp
+using System.Linq;
+using Newtonsoft.Json.Linq;
+
+namespace Bombench.Bridge.Core
+{
+    public static class Serializers
+    {
+        // Bomb-level module entries carry identity only — never per-type visible state.
+        private static JObject ModuleIdentity(ModuleView m) => new JObject {
+            ["id"] = m.Id, ["type"] = m.Type, ["face"] = m.Face,
+            ["position"] = new JArray(m.Col, m.Row), ["solved"] = m.Solved };
+
+        public static JObject Bomb(BombInfo b)
+        {
+            var indicators = new JArray(b.Indicators.Select(i =>
+                new JObject { ["label"] = i.Label, ["lit"] = i.Lit }));
+            return new JObject {
+                ["timer"] = b.Timer, ["strikes"] = b.Strikes, ["state"] = b.Phase,
+                ["serial"] = b.Serial, ["batteries"] = b.Batteries,
+                ["indicators"] = indicators, ["ports"] = new JArray(b.Ports),
+                ["modules"] = new JArray(b.Modules.Select(ModuleIdentity)) };
+        }
+
+        public static JObject Module(ModuleView m)
+        {
+            var json = new JObject { ["id"] = m.Id, ["type"] = m.Type, ["solved"] = m.Solved };
+            switch (m.Type)
+            {
+                case "wires":  json["wires"] = new JArray(m.Wires); break;
+                case "button": json["color"] = m.Color; json["label"] = m.Label; break;
+                case "keypad": json["symbols"] = new JArray(m.Symbols); break;
+            }
+            return json;
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Run to verify they pass**
+
+Run: `dotnet test BridgeCore.Tests --filter SerializerTests`
+Expected: 4 passed.
+
+- [ ] **Step 5: Commit (fork)**
+
+```bash
+git add TwitchPlaysAssembly/Src/Bridge/Core/Serializers.cs BridgeCore.Tests/SerializerTests.cs
+git commit -m "feat: allowlisted observation serializers"
+```
+
+---
+
+### Task B5: Dispatcher — route by type; events before response; act coroutine
+
+**Files (fork):** Create `Bridge/Core/Dispatcher.cs`; Test `BridgeCore.Tests/DispatcherTests.cs`.
+
+**Interfaces:**
+- Consumes: `IBombView`, `Protocol`, `ActResult`, `Serializers`.
+- Produces: `Dispatcher.Dispatch(string line, IBombView view, Action<string> send) -> IEnumerator`. Synchronous requests write one response line; `act`/`start_mission` are coroutines (driven to completion). Events are sent before the response. Tests pump the enumerator with a helper.
+
+- [ ] **Step 1: Failing tests** (`BridgeCore.Tests/DispatcherTests.cs`)
+
+```csharp
+using System.Collections;
+using System.Collections.Generic;
+using Bombench.Bridge.Core;
+using BridgeCore.Tests;
+using Newtonsoft.Json.Linq;
+using NUnit.Framework;
+
+public class DispatcherTests
+{
+    private static List<string> Run(string line, IBombView view)
+    {
+        var sent = new List<string>();
+        var e = Dispatcher.Dispatch(line, view, sent.Add);
+        while (e.MoveNext()) { }   // pump the coroutine to completion
+        return sent;
+    }
+
+    [Test]
+    public void Observe_bomb_returns_edgework_and_modules()
+    {
+        var sent = Run("{\"id\":1,\"type\":\"observe\"}", FakeBombView.SingleWires());
+        var data = JObject.Parse(sent[0])["data"];
+        Assert.That(data.Value<string>("serial"), Is.EqualTo("AB3CD1"));
+        Assert.That(data["modules"][0].Value<string>("type"), Is.EqualTo("wires"));
+    }
+
+    [Test]
+    public void Observe_module_returns_visible_state()
+    {
+        var sent = Run("{\"id\":2,\"type\":\"observe\",\"module_id\":1}", FakeBombView.SingleWires());
+        Assert.That(JObject.Parse(sent[0])["data"]["wires"].ToObject<string[]>(),
+            Is.EqualTo(new[] { "red", "blue", "yellow", "blue" }));
+    }
+
+    [Test]
+    public void Successful_act_pushes_events_before_response()
+    {
+        var sent = Run("{\"id\":3,\"type\":\"act\",\"module_id\":1,\"command\":\"cut 3\"}",
+                       FakeBombView.SingleWires());
+        // events first, response last
+        Assert.That(JObject.Parse(sent[0]).Value<string>("event"), Is.EqualTo("module_solved"));
+        Assert.That(JObject.Parse(sent[1]).Value<string>("event"), Is.EqualTo("bomb_defused"));
+        var resp = JObject.Parse(sent[2]);
+        Assert.That(resp.Value<bool>("ok"), Is.True);
+        Assert.That(resp["data"].Value<string>("result"), Is.EqualTo("success"));
+    }
+
+    [Test]
+    public void Strike_act_pushes_strike_event()
+    {
+        var sent = Run("{\"id\":4,\"type\":\"act\",\"module_id\":1,\"command\":\"cut 1\"}",
+                       FakeBombView.SingleWires());
+        Assert.That(JObject.Parse(sent[0]).Value<string>("event"), Is.EqualTo("strike"));
+        Assert.That(JObject.Parse(sent[1])["data"].Value<string>("result"), Is.EqualTo("strike"));
+    }
+
+    [Test]
+    public void Rejected_act_has_reason_no_event()
+    {
+        var sent = Run("{\"id\":5,\"type\":\"act\",\"module_id\":1,\"command\":\"wiggle\"}",
+                       FakeBombView.SingleWires());
+        Assert.That(sent.Count, Is.EqualTo(1)); // no event line
+        Assert.That(JObject.Parse(sent[0])["data"].Value<string>("result"), Is.EqualTo("rejected"));
+    }
+
+    [Test]
+    public void Timer_and_status_round_trip()
+    {
+        var view = FakeBombView.SingleWires();
+        Assert.That(JObject.Parse(Run("{\"id\":6,\"type\":\"timer\",\"running\":false}", view)[0])
+            ["data"].Value<bool>("running"), Is.False);
+        Assert.That(JObject.Parse(Run("{\"id\":7,\"type\":\"status\"}", view)[0])
+            ["data"].Value<string>("state"), Is.EqualTo("active"));
+    }
+
+    [Test]
+    public void Unknown_type_errors()
+    {
+        var o = JObject.Parse(Run("{\"id\":8,\"type\":\"dance\"}", FakeBombView.SingleWires())[0]);
+        Assert.That(o.Value<bool>("ok"), Is.False);
+    }
+}
+```
+
+- [ ] **Step 2: Run to verify they fail**
+
+Run: `dotnet test BridgeCore.Tests --filter DispatcherTests`
+Expected: FAIL — `Dispatcher` does not exist.
+
+- [ ] **Step 3: Write `Bridge/Core/Dispatcher.cs`**
+
+```csharp
+using System;
+using System.Collections;
+using Newtonsoft.Json.Linq;
+
+namespace Bombench.Bridge.Core
+{
+    public static class Dispatcher
+    {
+        public static IEnumerator Dispatch(string line, IBombView view, Action<string> send)
+        {
+            long id; string type; JObject req;
+            try { (id, type, req) = Protocol.ParseRequest(line); }
+            catch (Exception e) { send(Protocol.Error(0, "bad request: " + e.Message)); yield break; }
+
+            switch (type)
+            {
+                case "observe":
+                    var moduleTok = req["module_id"];
+                    if (moduleTok == null || moduleTok.Type == JTokenType.Null)
+                        send(Protocol.Response(id, Serializers.Bomb(view.ReadBomb())));
+                    else
+                    {
+                        int mid = (int)moduleTok;
+                        if (!view.HasModule(mid)) send(Protocol.Error(id, "no module " + mid));
+                        else send(Protocol.Response(id, Serializers.Module(view.ReadModule(mid))));
+                    }
+                    yield break;
+
+                case "timer":
+                    view.SetTimerRunning(req.Value<bool>("running"));
+                    send(Protocol.Response(id, new JObject { ["running"] = req.Value<bool>("running") }));
+                    yield break;
+
+                case "status":
+                    send(Protocol.Response(id, new JObject {
+                        ["state"] = view.Phase, ["strikes"] = view.Strikes }));
+                    yield break;
+
+                case "act":
+                {
+                    int mid = req.Value<int>("module_id");
+                    if (!view.HasModule(mid)) { send(Protocol.Error(id, "no module " + mid)); yield break; }
+                    var before = view.Snapshot(mid);
+                    yield return view.ExecuteCommand(mid, req.Value<string>("command"));
+                    int strikesAfter = view.Strikes;
+                    bool solvedAfter = view.ReadModule(mid).Solved;
+                    string phase = view.Phase;
+                    var data = ActResult.Compute(before, strikesAfter, solvedAfter, phase, view.LastRejectionText);
+                    string result = data.Value<string>("result");
+                    if (result == "success") send(Protocol.Event("module_solved", new JObject { ["module_id"] = mid }));
+                    if (result == "strike") send(Protocol.Event("strike", new JObject { ["strikes"] = strikesAfter }));
+                    if (phase == "defused") send(Protocol.Event("bomb_defused", new JObject()));
+                    if (phase == "exploded") send(Protocol.Event("bomb_exploded", new JObject()));
+                    send(Protocol.Response(id, data));
+                    yield break;
+                }
+
+                case "start_mission":
+                    yield return view.StartMission(req.Value<string>("spec"));
+                    var modules = new JArray();
+                    foreach (var m in view.ReadBomb().Modules)
+                        modules.Add(new JObject { ["id"] = m.Id, ["type"] = m.Type, ["face"] = m.Face,
+                            ["position"] = new JArray(m.Col, m.Row), ["solved"] = m.Solved });
+                    send(Protocol.Response(id, new JObject { ["modules"] = modules }));
+                    yield break;
+
+                default:
+                    send(Protocol.Error(id, "unknown type: " + type));
+                    yield break;
+            }
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Run to verify they pass**
+
+Run: `dotnet test BridgeCore.Tests --filter DispatcherTests`
+Expected: 7 passed.
+
+- [ ] **Step 5: Full core suite**
+
+Run: `dotnet test BridgeCore.Tests`
+Expected: all green (smoke + Protocol + ActResult + Serializer + Dispatcher).
+
+- [ ] **Step 6: Commit (fork)**
+
+```bash
+git add TwitchPlaysAssembly/Src/Bridge/Core/Dispatcher.cs BridgeCore.Tests/DispatcherTests.cs
+git commit -m "feat: bridge dispatcher (events-before-response, act coroutine)"
+```
+
+---
+
+## PART C — Unity adapter (C#, in-game; review + live-suite gated)
+
+> These tasks touch `UnityEngine`/`Assembly-CSharp` and cannot run under `dotnet test`. Each ends with a **self-review checkpoint**; correctness is gated by the live suite (Part D). API citations are to `./KtaneTwitchPlays`. Two visible-state getters are confirmed at first Unity compile (noted inline) — they name the exact component, not a guess.
+
+### Task C1: Transport swap in `IRCConnection.cs`
+
+Replace the Twitch socket/SSL with a localhost `TcpListener` + newline-JSON reader; keep `OnMessageReceived`/`SendMessage` signatures.
+
+**Files (fork):** Modify `TwitchPlaysAssembly/Src/Helpers/IRCConnection.cs`.
+
+**Interfaces:**
+- Produces: `IRCConnection.Instance.TryDequeueRequest(out string line)` (drained by `BridgeServer`); `IRCConnection.Instance.SendToBridge(string line)` (outbound writer).
+
+- [ ] **Step 1: Remove IRC/SSL machinery**
+
+Delete the BouncyCastle TLS stack (`TlsClientProtocol`/`TPTlsClient`/`SecureRandom`, `IRCConnection.cs:572–595`), the insecure fallback (`:600–607`), and PING/PONG (`SendCommand("PING")` `:843`, match `:1053`). Keep the `IRCConnection` MonoBehaviour singleton (`Instance` `:1090`), `OnMessageReceived` (`:1088`), and all `SendMessage` overloads (`:695/698/703`) — only the transport changes.
+
+- [ ] **Step 2: Add the bridge transport fields + reader**
+
+```csharp
+// --- bridge transport (replaces IRC socket) ---
+private System.Net.Sockets.TcpListener _listener;
+private System.Net.Sockets.TcpClient _client;
+private System.IO.StreamReader _reader;
+private System.IO.StreamWriter _writer;
 private readonly object _writeLock = new object();
-private readonly Queue<string> _inbound = new Queue<string>();
+private readonly System.Collections.Generic.Queue<string> _inbound =
+    new System.Collections.Generic.Queue<string>();
 
 private void StartBridge(int port)
 {
-    _listener = new TcpListener(IPAddress.Loopback, port);
+    _listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, port);
     _listener.Start();
-    new Thread(ReadLoop) { IsBackground = true }.Start();
+    new System.Threading.Thread(ReadLoop) { IsBackground = true }.Start();
 }
 
 private void ReadLoop()
 {
     _client = _listener.AcceptTcpClient();
-    _reader = new StreamReader(_client.GetStream(), Encoding.UTF8);
-    _writer = new StreamWriter(_client.GetStream(), new UTF8Encoding(false)) { AutoFlush = true };
+    var stream = _client.GetStream();
+    _reader = new System.IO.StreamReader(stream, System.Text.Encoding.UTF8);
+    _writer = new System.IO.StreamWriter(stream, new System.Text.UTF8Encoding(false)) { AutoFlush = true };
     string line;
     while ((line = _reader.ReadLine()) != null)
-    {
         lock (_inbound) { _inbound.Enqueue(line); }
-    }
 }
 
-// Drained on the main thread by BridgeServer.
-public bool TryDequeueRequest(out string jsonLine)
+public bool TryDequeueRequest(out string line)
 {
     lock (_inbound)
     {
-        if (_inbound.Count == 0) { jsonLine = null; return false; }
-        jsonLine = _inbound.Dequeue();
+        if (_inbound.Count == 0) { line = null; return false; }
+        line = _inbound.Dequeue();
         return true;
     }
 }
 
-public void SendToBridge(string jsonLine)
+public void SendToBridge(string line)
 {
-    lock (_writeLock) { _writer.WriteLine(jsonLine); }
+    lock (_writeLock) { if (_writer != null) _writer.WriteLine(line); }
 }
 ```
 
-`VERIFY ON BUILD MACHINE`: the bridge port source. Candidate: a TP mod-settings JSON field (TP already reads mod settings); else hard-code `8765` to match `config.toml`'s `bridge_port` default and document it in HANDOFF.md.
+- [ ] **Step 3: Repoint startup**
 
-- [ ] **Step 3: Repoint the lifecycle**
-
-Call `StartBridge(port)` where `ConnectToIRC()` was invoked (recon: `TwitchPlaysService.cs` subscribes `OnMessageReceived` at startup). Leave that subscription intact — the `act` path still flows through `OnMessageReceived`.
-
-`VERIFY ON BUILD MACHINE`: the call site that previously started the IRC connection; replace it, do not add a second startup path.
+Replace the body of `ConnectToIRC()` (`:549`) — or its call from `Connect()` (`:410`/`:481`) — with `StartBridge(port)`. Read `port` from TP mod settings if available, else default `8765` (matches `config.toml`'s `bridge_port`); record the choice in HANDOFF.md. Leave the `OnMessageReceived` assignment (`TwitchPlaysService.cs:99`) intact — the `act` path still uses it.
 
 - [ ] **Step 4: Self-review checkpoint**
 
-- No remaining references to BouncyCastle, SSL, PING/PONG, or Twitch tags.
+- No remaining BouncyCastle/SSL/PING-PONG references; `using` for BouncyCastle removed.
 - `OnMessageReceived`/`SendMessage` signatures unchanged.
-- Reader runs on a background thread; inbound is queued (not processed on the socket thread — Unity APIs are main-thread only).
-- Commit in the fork: `git commit -am "feat: replace IRC transport with localhost TCP/JSON"`.
+- Reader is on a background thread; inbound is queued (no Unity calls off the main thread).
+- Commit (fork): `git commit -am "feat: replace IRC transport with localhost TCP/JSON"`.
 
 ---
 
-### Task 7: Bridge dispatcher and outbound framing (`BridgeServer.cs`)
+### Task C2: `BridgeServer` MonoBehaviour pump + outbound writer
 
-A MonoBehaviour that drains the inbound queue on the main thread (Unity `Update`), dispatches by request `type`, and writes responses — with pushed events emitted **before** the triggering response.
+Drains the inbound queue on the main thread and drives `Dispatcher.Dispatch` as a coroutine; provides the `send` sink over `SendToBridge`.
 
-**Files (in the fork):**
-- Create: `TwitchPlaysAssembly/Src/Bridge/BridgeServer.cs`
+**Files (fork):** Create `Bridge/Unity/BridgeServer.cs`.
 
 **Interfaces:**
-- Consumes: `IRCConnection.Instance.TryDequeueRequest`, `SendToBridge` (Task 6).
-- Produces: dispatch hooks `HandleObserve`, `HandleAct`, `HandleTimer`, `HandleStatus`, `HandleStartMission` (filled by Tasks 8–12); `PushEvent(string name, object data)` and `Respond(long id, object data)` / `RespondError(long id, string error)` used by all handlers.
+- Consumes: `IRCConnection.Instance.TryDequeueRequest`/`SendToBridge` (C1), `Dispatcher.Dispatch` (B5), `UnityBombView` (C3).
+- Produces: a registered MonoBehaviour with a live `IBombView`.
 
-- [ ] **Step 1: Write the dispatcher**
+- [ ] **Step 1: Write `Bridge/Unity/BridgeServer.cs`**
 
 ```csharp
-using System;
-using System.Collections.Generic;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
+using Bombench.Bridge.Core;
 using UnityEngine;
 
 public class BridgeServer : MonoBehaviour
 {
+    private IBombView _view;
+
+    public void Bind(IBombView view) { _view = view; }
+
     private void Update()
     {
         string line;
         while (IRCConnection.Instance.TryDequeueRequest(out line))
-            Dispatch(line);
-    }
-
-    private void Dispatch(string line)
-    {
-        JObject req;
-        try { req = JObject.Parse(line); }
-        catch (Exception e) { Debug.LogError("[bridge] bad request line: " + e.Message); return; }
-
-        long id = req.Value<long>("id");
-        string type = req.Value<string>("type");
-        try
-        {
-            switch (type)
-            {
-                case "observe":       HandleObserve(id, req); break;
-                case "act":           HandleAct(id, req); break;
-                case "timer":         HandleTimer(id, req); break;
-                case "status":        HandleStatus(id, req); break;
-                case "start_mission": HandleStartMission(id, req); break;
-                default:              RespondError(id, "unknown type: " + type); break;
-            }
-        }
-        catch (Exception e) { RespondError(id, e.Message); }
-    }
-
-    // Events MUST be written before the response that triggered them (wire contract).
-    public void PushEvent(string name, object data)
-    {
-        var payload = JObject.FromObject(data ?? new { });
-        payload["event"] = name;
-        IRCConnection.Instance.SendToBridge(payload.ToString(Formatting.None));
-    }
-
-    public void Respond(long id, object data)
-    {
-        var resp = new JObject { ["id"] = id, ["ok"] = true,
-                                 ["data"] = JToken.FromObject(data ?? new { }) };
-        IRCConnection.Instance.SendToBridge(resp.ToString(Formatting.None));
-    }
-
-    public void RespondError(long id, string error)
-    {
-        var resp = new JObject { ["id"] = id, ["ok"] = false, ["error"] = error };
-        IRCConnection.Instance.SendToBridge(resp.ToString(Formatting.None));
+            StartCoroutine(Dispatcher.Dispatch(line, _view, IRCConnection.Instance.SendToBridge));
     }
 }
 ```
 
-- [ ] **Step 2: Register the MonoBehaviour and the bomb hooks**
+- [ ] **Step 2: Register the MonoBehaviour**
 
-Add `BridgeServer` to the same GameObject TP uses for its service singletons (recon: `TwitchPlaysService`). Subscribe TP's existing strike/solve/defuse/explode notifications to `PushEvent`.
+Attach `BridgeServer` to the GameObject hosting TP's service singletons (alongside `TwitchPlaysService`); call `Bind(new UnityBombView())` (C3) once a bomb is active. `Update`-driven draining keeps all game access on the main thread.
 
-`VERIFY ON BUILD MACHINE`: the strike/solve/defuse/explode notification surface. Candidates from recon: `TwitchGame` lifecycle hooks; `Bomb.NumStrikes` deltas; `KMBombModule.OnPass`/`OnStrike` per module. Wire each to `PushEvent("strike", new { strikes })`, `PushEvent("module_solved", new { module_id })`, `PushEvent("bomb_defused", null)`, `PushEvent("bomb_exploded", null)`.
+`NOTE (in-game):` because `act`/`start_mission` are single-in-flight by protocol, starting a fresh coroutine per dequeued line is safe; if defensive serialization is wanted, gate `Update` on "no act coroutine running."
 
 - [ ] **Step 3: Self-review checkpoint**
 
-- Inbound is drained only in `Update` (main thread).
-- `PushEvent` precedes `Respond` in every handler that triggers an event (enforced in Task 8).
-- One JSON object per line, no embedded newlines (`Formatting.None`).
-- Commit in the fork: `git commit -am "feat: bridge request dispatcher and framing"`.
+- Inbound drained only in `Update` (main thread).
+- The `send` sink is `SendToBridge` (lock-serialized in C1).
+- Commit (fork): `git commit -am "feat: BridgeServer main-thread pump"`.
 
 ---
 
-### Task 8: Action execution (`ActExecutor.cs`)
+### Task C3: `UnityBombView` — live reads + timer
 
-Single-act-in-flight: snapshot strikes + solved-count, route a synthesized TP command through the existing solver path, capture rejection text, then compute the result from the deltas.
+Implements the read side of `IBombView` over `TwitchGame`/`TwitchBomb`/components, and timer control.
 
-**Files (in the fork):**
-- Create: `TwitchPlaysAssembly/Src/Bridge/ActExecutor.cs`
-- Modify: `BridgeServer.cs` (`HandleAct`)
+**Files (fork):** Create `Bridge/Unity/UnityBombView.cs`.
 
 **Interfaces:**
-- Consumes: module-id↔module map (Task 11), `OnMessageReceived`/`SendMessage` (Task 6), `Bomb.NumStrikes` (recon-verified).
-- Produces: `HandleAct(long id, JObject req)` emitting any event(s) then the act result dict.
+- Consumes: `TwitchGame.Instance` (`TwitchGame.cs:20/21`), `TwitchBomb` (`TwitchBomb.cs`), vanilla components.
+- Produces: `ReadBomb`, `ReadModule`, `HasModule`, `Snapshot`, `Strikes`, `Phase`, `SetTimerRunning`. (`ExecuteCommand`/`StartMission` land in C4/C5 — leave `NotImplementedException` stubs until then.)
 
-- [ ] **Step 1: Implement the delta-based executor**
+- [ ] **Step 1: id assignment + bomb/module reads**
 
 ```csharp
-using System.Collections;
-using Newtonsoft.Json.Linq;
+using System.Collections.Generic;
+using System.Linq;
+using Bombench.Bridge.Core;
 
-public class ActExecutor
+public partial class UnityBombView : IBombView
 {
-    private string _rejectionText;  // captured from SendMessage during the in-flight window
+    private readonly Dictionary<int, TwitchModule> _byId = new Dictionary<int, TwitchModule>();
+    private TwitchBomb Bomb => TwitchGame.Instance.Bombs[0];           // TwitchGame.cs:20
 
-    public IEnumerator Execute(BridgeServer bridge, long id, int moduleId, string command)
-    {
-        var module = ModuleRegistry.Get(moduleId);   // Task 11
-        if (module == null) { bridge.RespondError(id, "no module " + moduleId); yield break; }
+    public UnityBombView() { AssignIds(); }
 
-        int strikesBefore = BombState.Strikes;        // Task 9 wrapper over Bomb.NumStrikes
-        bool solvedBefore = module.Solved;
-        _rejectionText = null;
-
-        // Route through TP's existing command path so Button hold/release timing
-        // (encapsulated against the live timer) is preserved. Single-in-flight:
-        // the harness pauses the timer and issues one act at a time.
-        yield return RunTpCommand(module, command);
-
-        int strikesAfter = BombState.Strikes;
-        bool solvedAfter = module.Solved;
-
-        string result;
-        if (solvedAfter && !solvedBefore) result = "success";
-        else if (strikesAfter > strikesBefore) result = "strike";
-        else result = "rejected";
-
-        if (result == "success")
-            bridge.PushEvent("module_solved", new { module_id = moduleId });
-        if (result == "strike")
-            bridge.PushEvent("strike", new { strikes = strikesAfter });
-        string bomb = BombState.Phase;  // "active" | "defused" | "exploded"
-        if (bomb == "defused") bridge.PushEvent("bomb_defused", null);
-        if (bomb == "exploded") bridge.PushEvent("bomb_exploded", null);
-
-        var data = new JObject { ["result"] = result, ["strikes"] = strikesAfter, ["bomb"] = bomb };
-        if (result == "rejected") data["reason"] = _rejectionText ?? "command rejected";
-        bridge.Respond(id, data);
-    }
-}
-```
-
-- [ ] **Step 2: Route the command and capture rejection text**
-
-`VERIFY ON BUILD MACHINE`: `RunTpCommand`. Recon facts to build on:
-- Solvers implement `RespondToCommandInternal()` as a Unity coroutine, dispatched from `ComponentSolver.cs`; modules are addressed by TP position codes.
-- Rejection/feedback is emitted via yielded `"sendtochat..."` strings and `IRCConnection.SendMessage`.
-
-Confirm the exact entry point that takes a command string for a given module and yields until completion (candidate: the per-module command handler invoked by `TwitchModule`/`CommandQueue`). Tap `SendMessage` output during the in-flight window into `_rejectionText`. Because exactly one act is in flight, no correlation id is needed.
-
-- [ ] **Step 3: Wire `HandleAct`** (`BridgeServer.cs`)
-
-```csharp
-    private void HandleAct(long id, JObject req)
-    {
-        int moduleId = req.Value<int>("module_id");
-        string command = req.Value<string>("command");
-        StartCoroutine(new ActExecutor().Execute(this, id, moduleId, command));
-    }
-```
-
-- [ ] **Step 4: Self-review checkpoint**
-
-- Result derives from observed deltas, never from inspecting solution state.
-- Events are pushed before `Respond` (contract).
-- `rejected` carries a reason; `success`/`strike` do not require one.
-- Commit in the fork: `git commit -am "feat: single-in-flight act executor"`.
-
----
-
-### Task 9: Bomb state wrapper and timer control
-
-A thin read-side wrapper over the live bomb plus the `timer` handler.
-
-**Files (in the fork):**
-- Create: `TwitchPlaysAssembly/Src/Bridge/BombState.cs`
-- Modify: `BridgeServer.cs` (`HandleTimer`, `HandleStatus`)
-
-**Interfaces:**
-- Produces: `BombState.Strikes`, `BombState.Phase` (`"active"|"defused"|"exploded"`), `BombState.TimeRemaining`, `BombState.SetTimerRunning(bool)`.
-
-- [ ] **Step 1: Implement `BombState`**
-
-```csharp
-public static class BombState
-{
-    public static int Strikes => CurrentBomb.NumStrikes;            // recon-verified field
-    public static float TimeRemaining => CurrentBomb.GetTimer().TimeRemaining;  // recon-verified
-
-    public static string Phase
-    {
-        get
-        {
-            if (CurrentBomb.HasDetonated) return "exploded";
-            if (CurrentBomb.IsSolved) return "defused";
-            return "active";
-        }
-    }
-
-    // Timer pause = freeze the countdown without pausing the simulation (recon-verified public API).
-    public static void SetTimerRunning(bool running)
-        => CurrentBomb.GetTimer().SetRateModifier(running ? 1f : 0f);
-}
-```
-
-`VERIFY ON BUILD MACHINE`:
-- `CurrentBomb` accessor — how TP reaches the active `Bomb` (candidate: `TwitchGame`/`TwitchBomb`'s bomb reference). Recon confirms `Bomb.NumStrikes`, `NumStrikesToLose`, `GetTimer().TimeRemaining`, and `TimerComponent.SetRateModifier(float)` exist and are public.
-- `HasDetonated` / `IsSolved` phase predicates — candidates near `NumStrikes`/`NumStrikesToLose`; else derive (`NumStrikes >= NumStrikesToLose` → exploded; all modules solved → defused).
-
-- [ ] **Step 2: Wire `HandleTimer` and `HandleStatus`** (`BridgeServer.cs`)
-
-```csharp
-    private void HandleTimer(long id, JObject req)
-    {
-        bool running = req.Value<bool>("running");
-        BombState.SetTimerRunning(running);
-        Respond(id, new { running });
-    }
-
-    private void HandleStatus(long id, JObject req)
-        => Respond(id, new { state = BombState.Phase, strikes = BombState.Strikes });
-```
-
-- [ ] **Step 3: Self-review checkpoint**
-
-- `SetRateModifier(0)` freezes the countdown but does not pause module simulation (Button release timing still works during an act, when the timer is set running).
-- `Phase` strings match the wire contract exactly.
-- Commit in the fork: `git commit -am "feat: bomb state wrapper and timer control"`.
-
----
-
-### Task 10: Per-module observation serializers
-
-One serializer per v1 module type, each emitting **only** its allowlisted human-visible fields (mirroring the fake bridge's module observations from Task 2).
-
-**Files (in the fork):**
-- Create: `Bridge/Serializers/WiresSerializer.cs`, `ButtonSerializer.cs`, `KeypadSerializer.cs`
-
-**Interfaces:**
-- Produces: `Serialize(module) -> JObject` per type. Allowlists (must match Task 3 fixtures):
-  - wires: `{id, type:"wires", solved, wires:[color...]}`
-  - button: `{id, type:"button", solved, color, label}`
-  - keypad: `{id, type:"keypad", solved, symbols:[name...]}`
-
-- [ ] **Step 1: Write the serializers (allowlist shape fixed; field reads to verify)**
-
-```csharp
-// WiresSerializer
-public static JObject SerializeWires(BridgeModule m)
-{
-    var wires = new JArray();
-    foreach (var w in m.WireColors())          // VERIFY: read visible wire colors only
-        wires.Add(w);
-    return new JObject { ["id"] = m.Id, ["type"] = "wires",
-                         ["solved"] = m.Solved, ["wires"] = wires };
-}
-
-// ButtonSerializer
-public static JObject SerializeButton(BridgeModule m)
-    => new JObject { ["id"] = m.Id, ["type"] = "button", ["solved"] = m.Solved,
-                     ["color"] = m.ButtonColor(), ["label"] = m.ButtonLabel() };
-
-// KeypadSerializer
-public static JObject SerializeKeypad(BridgeModule m)
-{
-    var symbols = new JArray();
-    foreach (var s in m.KeypadSymbols()) symbols.Add(s);   // VERIFY: visible symbol names only
-    return new JObject { ["id"] = m.Id, ["type"] = "keypad",
-                         ["solved"] = m.Solved, ["symbols"] = symbols };
-}
-```
-
-`VERIFY ON BUILD MACHINE`: the visible-state reads (`WireColors`, `ButtonColor`/`ButtonLabel`, `KeypadSymbols`) against each vanilla module's component (recon: vanilla solvers live in `ComponentSolvers/Vanilla/`; the underlying KMModule components hold the rendered colors/labels/symbols). **Read only what renders on the module face — never the solver's computed answer.**
-
-- [ ] **Step 2: Self-review checkpoint (leakage)**
-
-- For each serializer, list every field read and confirm a human at the bomb could see it. A wire's *position* and *color* are visible; "which wire is correct" is not.
-- The emitted key set must equal the Task 3 allowlist exactly — no extra fields.
-- Commit in the fork: `git commit -am "feat: Wires/Button/Keypad observation serializers"`.
-
----
-
-### Task 11: Module registry and bomb serializer
-
-Assign stable integer ids by spawn-enumeration order, map id→module for `act`/`observe`, and serialize the bomb-level view (edgework + module list).
-
-**Files (in the fork):**
-- Create: `Bridge/Serializers/BombSerializer.cs`, `Bridge/ModuleRegistry.cs`
-- Modify: `BridgeServer.cs` (`HandleObserve`)
-
-**Interfaces:**
-- Consumes: per-module serializers (Task 10), `BombState` (Task 9).
-- Produces: `ModuleRegistry.Build()` (called after spawn), `ModuleRegistry.Get(int id) -> BridgeModule`, `BombSerializer.Serialize() -> JObject`; `HandleObserve` returning bomb-level or per-module data.
-
-- [ ] **Step 1: Module registry**
-
-```csharp
-public static class ModuleRegistry
-{
-    private static readonly Dictionary<int, BridgeModule> _byId = new Dictionary<int, BridgeModule>();
-
-    // Called once after the bomb finishes spawning (Task 12). Ids are 1-based,
-    // assigned in solvable-module enumeration order, stable for the run.
-    public static void Build(IEnumerable<object> solvableModules)
+    public void AssignIds()                                            // enumeration order, 1-based
     {
         _byId.Clear();
         int id = 1;
-        foreach (var raw in solvableModules)
-            _byId[id] = new BridgeModule(id++, raw);   // VERIFY: BridgeModule wraps TP's module type
+        foreach (var m in TwitchGame.Instance.Modules) _byId[id++] = m; // TwitchGame.cs:21
     }
 
-    public static BridgeModule Get(int id)
-        => _byId.TryGetValue(id, out var m) ? m : null;
+    public bool HasModule(int id) => _byId.ContainsKey(id);
+    public int Strikes => Bomb.StrikeCount;                            // TwitchBomb.cs:775 -> Bomb.NumStrikes
 
-    public static IEnumerable<BridgeModule> All => _byId.Values;
-}
-```
+    public string Phase                                               // TwitchGame.cs:170 / TwitchBomb.cs:765
+        => Bomb.Bomb.HasDetonated ? "exploded" : Bomb.IsSolved() ? "defused" : "active";
 
-`VERIFY ON BUILD MACHINE`: the solvable-module list source and ordering. Recon: TP exposes solvable/solved module id lists; `TwitchGame` instantiates `TwitchModule` per module. `BridgeModule` wraps whatever TP module object carries the type, face, position, solved-flag, and the visible-state reads Task 10 needs. Confirm enumeration order is deterministic per spawn.
+    public ActSnapshot Snapshot(int id)
+        => new ActSnapshot { Strikes = Strikes, Solved = _byId[id].Solved }; // TwitchModule.cs:44
 
-- [ ] **Step 2: Bomb serializer**
+    public void SetTimerRunning(bool running)                         // TwitchBomb.cs:723
+        => Bomb.Bomb.GetTimer().SetRateModifier(running ? 1f : 0f);   // CONFIRM in-game: 0 freezes
 
-```csharp
-public static class BombSerializer
-{
-    public static JObject Serialize()
+    public ModuleView ReadModule(int id)
     {
-        var modules = new JArray();
-        foreach (var m in ModuleRegistry.All)
-            modules.Add(new JObject { ["id"] = m.Id, ["type"] = m.Type, ["face"] = m.Face,
-                                      ["position"] = new JArray(m.Col, m.Row),
-                                      ["solved"] = m.Solved });
-        return new JObject {
-            ["timer"] = BombState.TimeRemaining,
-            ["strikes"] = BombState.Strikes,
-            ["state"] = BombState.Phase,
-            ["serial"] = Edgework.Serial(),                 // VERIFY (below)
-            ["batteries"] = Edgework.BatteryCount(),
-            ["indicators"] = Edgework.Indicators(),         // [{label, lit}]
-            ["ports"] = Edgework.Ports(),                   // [name...]
-            ["modules"] = modules,
-        };
+        if (!_byId.TryGetValue(id, out var m)) return null;
+        var view = new ModuleView { Id = id, Type = TypeOf(m), Solved = m.Solved,
+                                    Face = "front", Col = id - 1, Row = 0 };
+        FillVisibleState(view, m);   // C-step 2
+        return view;
+    }
+
+    private static string TypeOf(TwitchModule m)
+    {
+        var name = m.BombComponent.GetModuleID();   // ComponentSolver.cs:663
+        if (name.Contains("Wire")) return "wires";
+        if (name.Contains("Button")) return "button";
+        if (name.Contains("Keypad")) return "keypad";
+        return name;
     }
 }
 ```
 
-`VERIFY ON BUILD MACHINE`: structured edgework reads. Recon: TP's `TwitchBomb.FillEdgework()` queries `KMBombInfo`/`WidgetManager` for serial, batteries-per-holder, indicators `{label, on}`, ports-per-plate, plus extended widgets. Reuse those **query keys** (not the precomputed `EdgeworkText.text` blob) so fields stay structured. Map indicator `on`→`lit`.
+`CONFIRM in-game:` `TwitchModule.BombComponent.GetModuleID()` returns a stable vanilla id string for Wires/Button/Keypad; adjust the `TypeOf` mapping to the actual returned values. Face/position are stubbed front/linear for v1 (the harness only needs stable identity); a real face/grid read can come later.
 
-- [ ] **Step 3: Wire `HandleObserve`** (`BridgeServer.cs`)
+- [ ] **Step 2: visible-state reads (the thin unverified spots — named components)**
 
 ```csharp
-    private void HandleObserve(long id, JObject req)
+    private static void FillVisibleState(ModuleView v, TwitchModule m)
     {
-        var moduleToken = req["module_id"];
-        if (moduleToken == null || moduleToken.Type == JTokenType.Null)
+        switch (v.Type)
         {
-            Respond(id, BombSerializer.Serialize());
-            return;
+            case "wires":
+                var wires = ((WireSetComponent)m.BombComponent).wires;          // WireSetComponentSolver.cs:11
+                v.Wires = wires.Select(w => WireColor(w)).ToArray();
+                break;
+            case "button":
+                var button = ((ButtonComponent)m.BombComponent).button;         // ButtonComponentSolver.cs:15
+                v.Color = ButtonColor(button);
+                v.Label = ButtonLabel(button);
+                break;
+            case "keypad":
+                var buttons = ((KeypadComponent)m.BombComponent).buttons;       // KeypadComponentSolver.cs:11
+                v.Symbols = buttons.Select(b => KeypadSymbol(b)).ToArray();
+                break;
         }
-        var module = ModuleRegistry.Get((int)moduleToken);
-        if (module == null) { RespondError(id, "no module " + (int)moduleToken); return; }
-        Respond(id, module.SerializeVisible());   // dispatches to the Task 10 serializer by type
     }
 ```
+
+`CONFIRM in-game (read RENDERED state only, never the solver answer):`
+- `WireColor(SnippableWire)` — the wire's displayed color enum/name.
+- `ButtonColor(PressableButton)` / `ButtonLabel(PressableButton)` — the cap color and the printed word (ABORT/DETONATE/HOLD/PRESS).
+- `KeypadSymbol(KeypadButton)` — the rune identity drawn on the key.
+Open each component in `./KtaneTwitchPlays` (or the game DLLs) and bind these to the actual public members. These are the only reads not yet pinned; everything around them is fixed.
+
+- [ ] **Step 3: edgework via widget queries**
+
+```csharp
+    public BombInfo ReadBomb()
+    {
+        var b = Bomb;   // TwitchBomb
+        return new BombInfo {
+            Timer = b.Bomb.GetTimer().TimeRemaining,                    // TwitchBomb.cs:177
+            Strikes = Strikes, Phase = Phase,
+            Serial = b.QueryWidgets<string>(KMBombInfo.QUERYKEY_GET_SERIAL_NUMBER)
+                      .First()["serial"],                               // TwitchBomb.cs:508
+            Batteries = b.QueryWidgets<int>(KMBombInfo.QUERYKEY_GET_BATTERIES)
+                      .Sum(d => d["numbatteries"]),                     // :455
+            Indicators = b.QueryWidgets<string>(KMBombInfo.QUERYKEY_GET_INDICATOR)
+                      .Select(d => new Indicator { Label = d["label"], Lit = d["on"] == "True" })
+                      .ToArray(),                                       // :461 (on -> lit)
+            Ports = b.QueryWidgets<List<string>>(KMBombInfo.QUERYKEY_GET_PORTS)
+                      .SelectMany(d => d["presentPorts"]).ToArray(),    // :485
+            Modules = _byId.Select(kv => new ModuleView {
+                Id = kv.Key, Type = TypeOf(kv.Value), Solved = kv.Value.Solved,
+                Face = "front", Col = kv.Key - 1, Row = 0 }).ToArray() };
+    }
+```
+
+`CONFIRM in-game:` indicator `["on"]` is the string `"True"/"False"` (per `FillEdgework` usage); if it is a bool/int, adjust the `Lit` parse.
 
 - [ ] **Step 4: Self-review checkpoint**
 
-- Bomb-level allowlist equals the Task 3 `BOMB_ALLOWED` set exactly.
-- `position` is `[col, row]` consistently with the fake bridge.
-- Ids are assigned once at spawn and never reused.
-- Commit in the fork: `git commit -am "feat: module registry and bomb-level serializer"`.
+- Every field read corresponds to something visible on the bomb (leakage).
+- `Phase` strings are exactly `active`/`defused`/`exploded`.
+- The `ReadBomb` module list carries identity only (visible state is omitted at bomb level — matches `Serializers.Bomb`).
+- Commit (fork): `git commit -am "feat: UnityBombView reads + timer control"`.
 
 ---
 
-### Task 12: Mission launch via DMG (`MissionLauncher.cs`)
+### Task C4: `UnityBombView.ExecuteCommand` — route + capture rejection
 
-`start_mission` builds a bomb from a text spec via the Dynamic Mission Generator (invoked by reflection, as TP's `DMGCommands.cs` does), waits for spawn, builds the registry, and returns the composition.
+Drive the module's `ComponentSolver.RespondToCommand` coroutine to completion (it already loops until strike/solve), capturing any chat feedback as the rejection reason.
 
-**Files (in the fork):**
-- Create: `Bridge/MissionLauncher.cs`
-- Modify: `BridgeServer.cs` (`HandleStartMission`)
+**Files (fork):** Modify `Bridge/Unity/UnityBombView.cs`.
 
 **Interfaces:**
-- Consumes: `ModuleRegistry.Build` (Task 11), `BombSerializer` module-list shape.
-- Produces: `HandleStartMission(long id, JObject req)` returning `{modules:[...]}` after the bomb is live.
+- Consumes: `TwitchModule.Solver.RespondToCommand(user, command)` (`ComponentSolver.cs:37`), `IRCConnection.SendMessage` (`:695`).
+- Produces: `IEnumerator ExecuteCommand(int id, string command)`; `string LastRejectionText`.
 
-- [ ] **Step 1: Implement the launcher (coroutine: launch → await spawn → build registry)**
+- [ ] **Step 1: Implement command routing + rejection capture**
 
 ```csharp
-using System.Collections;
-using Newtonsoft.Json.Linq;
-
-public class MissionLauncher
+public partial class UnityBombView
 {
-    public IEnumerator Launch(BridgeServer bridge, long id, string spec)
+    public string LastRejectionText { get; private set; }
+
+    public System.Collections.IEnumerator ExecuteCommand(int id, string command)
     {
-        // DMG accepts a text mission spec like "3*Wires time:5:00 5X".
-        bool started = DmgReflect.StartMission(spec);   // VERIFY (below)
-        if (!started) { bridge.RespondError(id, "DMG rejected spec: " + spec); yield break; }
+        LastRejectionText = null;
+        var module = _byId[id];
 
-        yield return WaitForBombSpawn();                // VERIFY (below)
-
-        ModuleRegistry.Build(DmgReflect.SolvableModules());
-        var modules = new JArray();
-        foreach (var m in ModuleRegistry.All)
-            modules.Add(new JObject { ["id"] = m.Id, ["type"] = m.Type, ["face"] = m.Face,
-                                      ["position"] = new JArray(m.Col, m.Row), ["solved"] = false });
-
-        BombState.SetTimerRunning(false);  // start paused — harness resumes only during act
-        bridge.Respond(id, new JObject { ["modules"] = modules });
+        // Capture solver feedback (yielded "sendtochat..." -> IRCConnection.SendMessage,
+        // ComponentSolver.cs:551/590) during this single-in-flight window.
+        System.Action<string> capture = msg => LastRejectionText = msg;
+        IRCConnection.OnBridgeChat += capture;   // CONFIRM hook (see note)
+        try
+        {
+            // RespondToCommand runs the module command and loops until strike/solve
+            // (ComponentSolver.cs:37/147), preserving Button hold/release timing.
+            yield return module.Solver.RespondToCommand("bridge", command);
+        }
+        finally { IRCConnection.OnBridgeChat -= capture; }
     }
 }
 ```
 
-`VERIFY ON BUILD MACHINE`:
-- `DmgReflect.StartMission` — the reflection entry point into DMG. Recon: TP integrates DMG via `DMGCommands.cs` by reflection; confirm the method/type names against the installed DMG version (`github.com/red031000/ktane-DynamicMissionGenerator`). Fallback (documented in HANDOFF.md): static KMMission asset selected by name.
-- `WaitForBombSpawn` — yield until modules exist and are interactable. Candidate: poll TP's solvable-module list until non-empty and the bomb's setup completes; cap with a timeout that `RespondError`s.
+`CONFIRM in-game:` rejection capture mechanism. The cleanest seam is a small static event on `IRCConnection` raised inside `SendMessage` (`:703`): add `public static event System.Action<string> OnBridgeChat;` and raise it where messages would have gone to chat. (This is additive and keeps `SendMessage`'s signature.) If a module rejects by yielding `"sendtochaterror ..."` rather than calling `SendMessage`, also surface those strings — inspect `ComponentSolver.SendToTwitchChat` (`:551`).
 
-- [ ] **Step 2: Wire `HandleStartMission`** (`BridgeServer.cs`)
+- [ ] **Step 2: Self-review checkpoint**
 
-```csharp
-    private void HandleStartMission(long id, JObject req)
-        => StartCoroutine(new MissionLauncher().Launch(this, id, req.Value<string>("spec")));
-```
-
-- [ ] **Step 3: Self-review checkpoint**
-
-- The response is sent only after the bomb is fully spawned and the registry is built.
-- The timer starts paused.
-- Returned composition matches `BombSerializer`'s module shape.
-- Commit in the fork: `git commit -am "feat: start_mission via DMG reflection"`.
+- `ExecuteCommand` yields until the solver coroutine completes (so `Dispatcher` reads post-command deltas).
+- Rejection text is captured only within the in-flight window and reset each call.
+- No solution state is read — the result is computed by the core from deltas alone.
+- Commit (fork): `git commit -am "feat: act command routing + rejection capture"`.
 
 ---
 
-### Task 13: Build, oracle run, and handoff verification
+### Task C5: `UnityBombView.StartMission` — DMG UI launch
 
-The single place the write-blind C# meets a real machine. Resolve every `VERIFY ON BUILD MACHINE` item, build the DLL, and run the oracle end-to-end.
+Launch a bomb from a text spec via DMG's UI (the only mechanism TP exposes), wait for spawn, re-assign ids.
 
-**Files:**
-- Modify: `docs/bridge-mod/HANDOFF.md` (this repo) — record results.
+**Files (fork):** Create `Bridge/Unity/MissionLauncher.cs`; modify `UnityBombView`.
 
-- [ ] **Step 1: Resolve all VERIFY items**
+**Interfaces:**
+- Consumes: DMG launch logic (`Commands/DMGCommands.cs:21/37/68/70` — sets the DMG page InputField text and clicks Run via `PageNavigation` reflection).
+- Produces: `IEnumerator StartMission(string spec)`.
 
-Grep the fork for `VERIFY` markers (and review Tasks 6–12 here). For each, confirm the real API name/signature against the installed TP/DMG/game DLLs and replace the candidate with the verified call. Record each resolution (what it actually was) in HANDOFF.md.
+- [ ] **Step 1: Implement the launcher**
 
-- [ ] **Step 2: Build the DLL**
+```csharp
+public partial class UnityBombView
+{
+    public System.Collections.IEnumerator StartMission(string spec)
+    {
+        yield return MissionLauncher.LaunchViaDmg(spec);   // drives the DMG page UI
+        yield return MissionLauncher.WaitForBombSpawn();   // until TwitchGame.Instance.Modules is populated
+        AssignIds();
+        SetTimerRunning(false);                            // start paused; harness resumes during act
+    }
+}
+```
 
-Run (on the build machine): `msbuild TwitchPlaysAssembly/TwitchPlaysAssembly.csproj`
-Expected: builds against `ktane_Data/Managed/` DLLs; output DLL copied into `[KTANE]/mods/Twitch Plays/`.
-Fix compile errors (these are the real type-mismatches the write-blind authoring couldn't catch); record notable ones in HANDOFF.md.
+`CONFIRM in-game:` `MissionLauncher.LaunchViaDmg` replicates `DMGCommands.Run` (`DMGCommands.cs:21`): reflect `PageNavigation` (`:37`), navigate to the DMG input page, set `Canvas/InputField.text = spec` (`:68`), invoke the `Run` button's `OnInteract()` (`:70`). Preconditions: DMG mod installed and the navigation able to reach the DMG page from the current state. `WaitForBombSpawn` polls `TwitchGame.Instance.Modules.Count > 0` and bomb setup completion, with a timeout that throws (surfaced by the harness as a failed `start_mission`). Document the fallback (static KMMission by name) in HANDOFF.md if DMG navigation proves unreliable.
 
-- [ ] **Step 3: Launch KTANE and connect the harness**
+- [ ] **Step 2: Self-review checkpoint**
 
-Start KTANE with the mod; from this repo, point a `GameClient` at the bridge port. Run a smoke sequence: `start_mission("1*Wires time:5:00")`, `observe()`, confirm a bomb-level dict with one wires module and structured edgework.
+- The coroutine returns only after the bomb is fully spawned and ids assigned.
+- Timer starts paused.
+- Commit (fork): `git commit -am "feat: start_mission via DMG UI launch"`.
 
-- [ ] **Step 4: Run the oracle against the real bridge**
+---
 
-Adapt `tests/oracle.py` to read the actual solution from the freshly archived `ktane.log` (the production path), then `play_solution` through the live bridge. Expected: the bomb defuses; the harness receives `module_solved` then `bomb_defused` events before the final act response.
-Repeat for `1*Button` and `1*Keypad`, then a combined `1*Wires 1*Button 1*Keypad`.
+### Task C6: Lifecycle event wiring
 
-- [ ] **Step 5: Verify timer pause and leakage by inspection**
+The act path (B5) already pushes events around a command. Add fallbacks for events that can occur outside an act window (e.g. a needy/auto strike, or detonation on timeout) so the harness still sees them.
 
-- Confirm the displayed countdown is frozen between acts and advances only during an act.
-- Capture one observation per module type from the live bridge and diff its key set against the Task 3 allowlists — they must match exactly.
+**Files (fork):** Modify `Bridge/Unity/BridgeServer.cs`.
+
+- [ ] **Step 1: Subscribe to TP notifications**
+
+Wire TP's existing strike/solve/defuse/explode notifications (around `TwitchGame.cs:170`, `TwitchBomb` strike/solve) to push events via the `send` sink, guarded so an event already emitted by the act path isn't duplicated (track last-pushed strike count / solved set).
+
+`CONFIRM in-game:` the exact TP notification hooks. For v1's timer-paused, turn-based bombs, out-of-act events are rare; if no clean hook exists, rely on the act-path events plus the post-act `status`, and note the limitation in HANDOFF.md.
+
+- [ ] **Step 2: Self-review checkpoint**
+
+- No duplicate events for the same strike/solve.
+- Commit (fork): `git commit -am "feat: lifecycle event wiring"`.
+
+---
+
+## PART D — Integration (live, env-gated)
+
+### Task D1: Live interaction suite (scripted-player vs the real bridge)
+
+The deterministic, no-LLM suite that exercises the Unity adapter — the only layer unit tests can't reach. Written now; **skipped unless `BOMBENCH_LIVE_BRIDGE=1`** and the game+mod are running (run in Task D2).
+
+**Files (this repo):** Create `tests/test_live_bridge.py`.
+
+**Interfaces:**
+- Consumes: `GameClient`, `play_solution` (A4). Reads the solution from the freshly-written `ktane.log`.
+
+- [ ] **Step 1: Write the env-gated suite** (`tests/test_live_bridge.py`)
+
+```python
+"""Deterministic live-bridge interaction suite (no LLM).
+
+Requires a running KTANE + bridge mod. Skipped unless BOMBENCH_LIVE_BRIDGE=1.
+A failure here is a code bug in the mod/bridge, never model ability. This is the
+only layer that exercises the Unity adapter (real serializer reads, command
+routing, timer, DMG launch).
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+
+import pytest
+
+from bombench.game_client import GameClient
+from tests.scripted_player import play_solution
+
+LIVE = os.environ.get("BOMBENCH_LIVE_BRIDGE") == "1"
+pytestmark = pytest.mark.skipif(not LIVE, reason="set BOMBENCH_LIVE_BRIDGE=1 with game+mod running")
+
+HOST = os.environ.get("BOMBENCH_BRIDGE_HOST", "127.0.0.1")
+PORT = int(os.environ.get("BOMBENCH_BRIDGE_PORT", "8765"))
+KTANE_LOG = pathlib.Path(os.environ.get("BOMBENCH_KTANE_LOG", ""))
+
+ALLOWLISTS = {
+    "wires": {"id", "type", "solved", "wires"},
+    "button": {"id", "type", "solved", "color", "label"},
+    "keypad": {"id", "type", "solved", "symbols"},
+}
+
+
+@pytest.fixture
+def client():
+    c = GameClient(HOST, PORT)
+    yield c
+    c.close()
+
+
+def _solution_from_log(module_type: str) -> list[str]:
+    """Parse the correct command(s) for a freshly-spawned module from ktane.log.
+    Implemented in D2 against real log lines; raises until then so the suite can't
+    silently pass with a stub."""
+    raise NotImplementedError("wire up ktane.log parsing in Task D2")
+
+
+@pytest.mark.parametrize("spec,mtype", [("1*Wires", "wires"), ("1*Button", "button"),
+                                        ("1*Keypad", "keypad")])
+def test_observe_matches_allowlist(client, spec, mtype):
+    client.start_mission(f"{spec} time:5:00")
+    obs = client.observe(module_id=1)
+    assert set(obs) == ALLOWLISTS[mtype]
+
+
+@pytest.mark.parametrize("spec,mtype", [("1*Wires", "wires"), ("1*Button", "button"),
+                                        ("1*Keypad", "keypad")])
+def test_correct_act_defuses_single_module(client, spec, mtype):
+    client.start_mission(f"{spec} time:5:00")
+    assert play_solution(client, {1: _solution_from_log(mtype)}) == "defused"
+    events = [e.event for e in client.pop_events()]
+    assert "module_solved" in events and "bomb_defused" in events
+
+
+def test_garbage_act_rejected_without_strike(client):
+    client.start_mission("1*Wires time:5:00")
+    client.set_timer(True)
+    result = client.act(1, "wiggle it")
+    client.set_timer(False)
+    assert result["result"] == "rejected" and result["strikes"] == 0
+
+
+def test_timer_frozen_between_acts(client):
+    client.start_mission("1*Wires time:5:00")
+    client.set_timer(False)
+    t0 = client.observe()["timer"]
+    client.observe()  # some wall-clock passes
+    assert client.observe()["timer"] == t0
+
+
+def test_combined_bomb_defuses(client):
+    client.start_mission("1*Wires 1*Button 1*Keypad time:5:00")
+    mods = {m["id"]: m["type"] for m in client.observe()["modules"]}
+    solution = {mid: _solution_from_log(mtype) for mid, mtype in mods.items()}
+    assert play_solution(client, solution) == "defused"
+```
+
+- [ ] **Step 2: Verify the suite is collected but skipped**
+
+Run: `uv run pytest tests/test_live_bridge.py -v`
+Expected: all tests SKIPPED (BOMBENCH_LIVE_BRIDGE unset). No import errors.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add tests/test_live_bridge.py
+git commit -m "test: env-gated live-bridge interaction suite (scripted-player)"
+```
+
+---
+
+### Task D2: Build, run the live suite, record handoff
+
+Build the mod in Unity, resolve the `CONFIRM in-game` items, run the live suite, and record results.
+
+**Files (this repo):** Create/Modify `docs/bridge-mod/HANDOFF.md`.
+
+- [ ] **Step 1: Resolve `CONFIRM in-game` items**
+
+Grep the fork for `CONFIRM` (and review C1–C6). For each — visible-state getters (C3-2), timer freeze value (C3-1), indicator `on` parse (C3-3), rejection-capture hook (C4), DMG navigation (C5), event hooks (C6) — bind to the real members and record what each turned out to be in HANDOFF.md.
+
+- [ ] **Step 2: Build in Unity**
+
+Build `TwitchPlaysAssembly` (Unity, or `msbuild` with `$(GameFolder)` set to the KTANE install). Copy the DLL to `[KTANE]/mods/Twitch Plays/`. Fix compile errors (the real type mismatches the standalone core couldn't catch); note notable ones in HANDOFF.md. Do **not** open the Unity editor on GameObjects (avoids an asset-bundle rebuild).
+
+- [ ] **Step 3: Run the C# core + Python suites (regression)**
+
+Run: `dotnet test KtaneTwitchPlays/BridgeCore.Tests` → all green.
+Run: `uv run pytest` → all green (live suite skipped).
+
+- [ ] **Step 4: Run the live suite against the game**
+
+Launch KTANE with the mod; navigate to the DMG page. Wire `_solution_from_log` (D1) to the real `ktane.log` format. Then:
+
+Run: `BOMBENCH_LIVE_BRIDGE=1 BOMBENCH_KTANE_LOG=<path> uv run pytest tests/test_live_bridge.py -v`
+Expected: all scenarios pass — per-module observe/allowlist, correct-act defuse with `module_solved`+`bomb_defused` events before the response, garbage rejected without strike, timer frozen, combined bomb defused.
+
+- [ ] **Step 5: Model smoke test (optional, env-gated, plumbing only)**
+
+With provider keys set, run one end-to-end Wires-only benchmark (cheap OpenRouter model) to shake out provider plumbing. This validates wiring, NOT bridge correctness — a model failure here is not a bridge bug.
 
 - [ ] **Step 6: Record results and commit**
 
-Fill in the HANDOFF.md verification checklist with pass/fail and any follow-ups. Commit in this repo:
+Fill in HANDOFF.md (resolved CONFIRM items, build notes, live-suite pass/fail, follow-ups). Commit in this repo:
 
 ```bash
 git add docs/bridge-mod/HANDOFF.md
-git commit -m "docs: bridge mod build + oracle verification results"
+git commit -m "docs: bridge mod build + live verification results"
 ```
 
-Tag the fork: `git tag bridge-mod-v1 && git push --tags`.
+Tag the fork: `cd KtaneTwitchPlays && git tag bridge-mod-v1`.
 
 ---
 
 ## Self-Review (against the spec)
 
 **Spec coverage:**
-- Transport swap → Task 6. Dispatcher/framing → Task 7. Single-in-flight act → Task 8. Timer control → Task 9. Per-module serializers → Task 10. Bomb serializer + module-id mapping → Task 11. DMG mission launch → Task 12. Lifecycle events → Tasks 7 (wiring) + 8 (emission). Leakage allowlist → Tasks 3 (Python guard) + 10/11 (C# self-review). Handoff verification → Task 13.
-- Harness-side: `start_mission` → Task 1. Extended multi-module fake bridge → Task 2. Button/Keypad leakage fixtures → Task 3. Oracle harness → Task 4.
-- Risks from the spec (command-completion hook, DMG reflection surface, module-id stability, widget query completeness, net35 build) → each is an explicit `VERIFY ON BUILD MACHINE` item resolved in Task 13.
+- Dispatcher-not-transport → B5 (core) + C1 (transport). POCO/`IBombView` seam → B1. Single-in-flight act → B5 (compute) + C4 (route). Timer control → C3. Per-module serializers/allowlist → B4 (shape) + C3-2 (read) + A3 (Python guard). Bomb serializer + edgework + id mapping → B4 + C3. DMG launch → C5. Lifecycle events → B5 + C6. `start_mission` (Python) → A1. Multi-module fake bridge → A2. Scripted-player → A4. Live interaction suite (the seam's gate) → D1/D2. Model smoke → D2-5.
+- Risks (visible-state getters, DMG preconditions, timer freeze value, command completion, net35 build) → each is a `CONFIRM in-game` item resolved in D2.
 
-**Placeholder scan:** No vague placeholders. `VERIFY ON BUILD MACHINE` items are deliberate, concrete verification tasks (each names a candidate API and the file to confirm it in) demanded by the write-blind constraint, not lazy gaps — they are the honest representation of what cannot be confirmed without a build machine.
+**Placeholder scan:** No vague placeholders. `CONFIRM in-game` items are concrete (each names the exact component/member and citation) and resolved in D2. `_solution_from_log` deliberately raises `NotImplementedError` (not a silent stub) until wired against the real log in D2; the suite is env-gated so this never affects CI.
 
-**Type consistency:** Wire-contract field names (`result`/`strikes`/`bomb`/`reason`; event names; `{id, type, face, position, solved}`; per-module allowlists) are identical across the fake bridge (Task 2), the leakage fixtures (Task 3), and the C# serializers (Tasks 10–11). `BombState.Phase` strings (`active`/`defused`/`exploded`) match the `bomb` field values.
+**Type/name consistency:** Wire-contract field names and the per-module allowlists are identical across the Python fake bridge (A2), Python leakage fixtures (A3), the C# core serializer tests (B4), and the live suite (D1). `Phase`/`bomb` strings (`active`/`defused`/`exploded`) match between `UnityBombView.Phase` (C3), `ActResult` (B3), and the wire contract. `IBombView` members defined in B1 are used unchanged in B5/C3/C4/C5.
+```

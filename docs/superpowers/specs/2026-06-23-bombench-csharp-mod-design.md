@@ -1,167 +1,165 @@
 # Bombench C# Bridge Mod — Design
 
-Phase 2 of bombench: the game-side **bridge mod**, a fork of
-[samfundev/KtaneTwitchPlays](https://github.com/samfundev/KtaneTwitchPlays) (MIT) that
-replaces the Twitch/IRC transport with a localhost TCP/JSON bridge speaking the wire
-contract the Python harness already encodes (`src/bombench/protocol.py`,
-`src/bombench/game_client.py`, `tests/fake_bridge.py`).
+Phase 2 of bombench: the game-side **bridge mod**, a fork of Twitch Plays KTANE (TP) that
+replaces the Twitch/IRC transport with a localhost TCP/JSON bridge speaking the wire contract
+the Python harness already encodes (`src/bombench/protocol.py`, `src/bombench/game_client.py`,
+`tests/fake_bridge.py`).
+
+The TP source is already vendored in this workspace at **`./KtaneTwitchPlays`** (a nested git
+checkout: the full Unity project, `TwitchPlaysAssembly/Src/`, and `Assets/Plugins/Managed/`
+holding `KMFramework.dll`/`Newtonsoft.Json.dll`). It builds via Unity (or msbuild with
+`$(GameFolder)` pointing at a KTANE install). API references below are to real symbols verified
+against that checkout.
 
 Builds on:
 - `docs/superpowers/specs/2026-06-11-bombench-design.md` — overall design and invariants.
-- `docs/superpowers/research/2026-06-11-tp-ktane-recon.md` — verified TP codebase facts.
+- `docs/superpowers/research/2026-06-11-tp-ktane-recon.md` — earlier TP recon (superseded on
+  specifics by the in-tree source).
 
 This spec covers **v1**: the bridge transport + dispatcher, bomb-level + Wires/Button/Keypad
-observation serializers, timer pause control, DMG-based mission launch, and the Python-side
-work needed to drive and test it (`start_mission` protocol support, an extended fake bridge,
-and the oracle integration harness).
+observation serializers, timer pause control, DMG mission launch, the Python-side `start_mission`
+support and multi-module fake bridge, and the test architecture (C# unit tests over a Unity-free
+core, the Python fake-bridge workhorse, and a deterministic live interaction suite).
 
 ## Constraints that shape this design
 
 | Constraint | Decision |
 |---|---|
-| **Build environment** | Write-blind. No local KTANE install on the dev/CI machine; the C# cannot be compiled or run here. The mod is authored as a spec-to-code artifact against the recon doc's verified API surface, and ships with a handoff verification checklist to be run on a machine with KTANE installed. |
-| **Bomb definition** | Dynamic Mission Generator (DMG): the bridge accepts a text mission spec (e.g. `3*Wires time:5:00`) and launches via DMG by reflection (TP's `DMGCommands.cs` pattern). Reproducibility comes from logging the generated bomb composition, not from RNG seeding. |
-| **Scope** | v1 bridge + 3 module serializers + the harness-side oracle integration test. The `aborted` run path, batch aggregation, and provider retry/backoff remain deferred. |
-| **What stays put** | `OnMessageReceived`/`SendMessage` signatures, all `ComponentSolver` subclasses, and every GameObject. No Unity-editor asset-bundle rebuild (that would need the Unity 5.x editor). |
+| **Build environment** | TP is local and buildable. C# is built in Unity (the author may ask the human to compile). Not write-blind — real symbols are read from `./KtaneTwitchPlays`. |
+| **Bomb definition** | Dynamic Mission Generator (DMG): the bridge launches a bomb from a text mission spec (e.g. `3*Wires time:5:00`). Reproducibility comes from logging the generated composition, not RNG seeding. **DMG launch is UI-driven** (`DMGCommands.Run` types into the DMG page's InputField and clicks Run via `PageNavigation` reflection); the bridge must be on the DMG page to launch. |
+| **Scope** | v1 bridge + 3 module serializers + the test architecture below. The `aborted` run path, batch aggregation, and provider retry/backoff remain deferred. |
+| **What stays put** | `OnMessageReceived`/`SendMessage` signatures (`IRCConnection.cs:1088/695`), all `ComponentSolver` subclasses, and every GameObject. No Unity-editor asset-bundle rebuild. |
 
-## Key realization: dispatcher, not just transport
+## Two structural decisions
 
-The recon doc's insertion plan — "synthesize an `IRCMessage` from each JSON line and let TP's
-chat-command parser run" — is only half right. Cross-reading it against the harness's actual
-wire contract shows the harness speaks **request/response RPC** (`observe`, `act`, `timer`,
-`status`, `start_mission`, each carrying an `id`), not a chat-command stream.
+### 1. Dispatcher, not just transport
 
-- Only **`act`** maps onto TP's existing command execution (feed a `!<module> <command>` string
-  through the solver path, preserving the Button hold/release timing the recon verified is
-  encapsulated against the live timer).
-- `observe`, `status`, `timer`, and `start_mission` are **direct state queries / control calls**
-  with no chat-command analogue. They need their own handlers.
+The harness speaks **request/response RPC** (`observe`, `act`, `timer`, `status`,
+`start_mission`, each carrying an `id`), not a chat-command stream. Only **`act`** maps onto TP's
+existing command execution; `observe`/`status`/`timer`/`start_mission` are direct state
+queries/control calls with no chat analogue. So the transport swap (byte-level I/O in
+`IRCConnection.cs`) is necessary but not sufficient — the design adds a **request dispatcher**.
 
-So the transport swap (byte-level I/O in `IRCConnection.cs`) is necessary but not sufficient;
-the design adds a small **request dispatcher** above it.
+### 2. A Unity-free core behind an `IBombView` seam
+
+`TwitchPlaysAssembly` references `UnityEngine`/`Assembly-CSharp` pervasively, so the full
+assembly can only run inside the game and cannot be unit-tested standalone. The bridge is
+therefore split:
+
+- **Bridge core (POCO, no `UnityEngine`):** request parsing, dispatch, response/event framing,
+  the act-result-from-deltas computation, serializer *shaping* (DTO → allowlisted JSON), and
+  module-id assignment. It touches the game **only** through an `IBombView` interface. This
+  compiles into both the mod and a standalone NUnit test project, so it gets real TDD.
+- **Unity adapter (`UnityBombView : IBombView`, the transport, the `BridgeServer` MonoBehaviour
+  pump, DMG launch):** the thin layer that reads live game state and routes commands. Kept as
+  dumb as possible — mostly field copies — so the untested surface is minimal. Covered by the
+  live interaction suite and review.
+
+The seam keeps the genuinely tricky logic (delta→result, allowlist shaping, framing order) on
+the testable side of the line.
 
 ## Architecture (game side)
 
 ```
-harness ──TCP newline-JSON──> IRCConnection (TcpListener, JSON reader)
-                                   │  inbound queue (thread-safe)
+harness ──TCP newline-JSON──> IRCConnection (TcpListener + JSON reader; transport only)
+                                   │  inbound queue
                                    ▼
-                              BridgeServer  ── main-thread coroutine pump
-                                   │
-            ┌──────────────────────┼───────────────────────────┐
-            ▼                      ▼                            ▼
-   act → TP command path    observe/status →            timer → SetRateModifier
-   (single-in-flight,       Serializers/*               start_mission → DMG reflect
-    delta-based result)     (allowlist fields)
-                                   │
-                              outbound writer (lock-serialized):
-                              events pushed BEFORE the response that caused them
+                       BridgeServer (MonoBehaviour pump, Update) ── main thread
+                                   │  drives ↓
+                       ┌─────────── Bridge core (POCO) ───────────┐
+                       │  Protocol · Dispatcher · ActProcessor    │
+                       │  Serializers · ModuleRegistry            │
+                       └──────────────────┬───────────────────────┘
+                                          │ IBombView
+                                   UnityBombView (reads TwitchGame/TwitchBomb/components,
+                                   routes act via Solver.RespondToCommand, SetRateModifier)
 ```
 
-### Components
+### Request handling
 
-**1. Transport swap — `Helpers/IRCConnection.cs` (modify in place).**
-Replace `ConnectToIRC()` with a `TcpListener` bound to `127.0.0.1:<port>`. Replace the IRC
-read loop with a newline-JSON reader that parses each line into a request object and enqueues
-it. Drop BouncyCastle, SSL, and PING/PONG. Keep `OnMessageReceived`/`SendMessage` signatures
-intact — they now serve only the `act` path, so the ~50 downstream call sites stay untouched.
+- **`observe`** → `IBombView.ReadBomb()` (no `module_id`) or `ReadModule(id)`; the core shapes the
+  DTO into allowlisted JSON.
+- **`act`** → single-act-in-flight (the harness is turn-based and pauses the timer, so exactly one
+  act is ever live). The core: snapshots strikes (`TwitchBomb.StrikeCount` → `Bomb.NumStrikes`)
+  and the module's `Solved` flag, drives `IBombView.ExecuteCommand(id, command)` (the adapter runs
+  the module's `ComponentSolver.RespondToCommand` coroutine to completion, which already loops
+  until strike/solve), captures any rejection text the solver emitted via `SendMessage`, then
+  computes the result by a **pure function** of the deltas: solved↑ → `success`; strikes↑ →
+  `strike`; neither + rejection → `rejected`. `IEnumerator` is framework-free, so the act
+  coroutine lives in the core and is driven to completion by an NUnit pump in tests.
+- **`timer`** → `IBombView.SetTimerRunning(bool)` → `Bomb.GetTimer().SetRateModifier(running ? 1f : 0f)`
+  (freeze the countdown without pausing the simulation; confirm the freeze value in-game — TP also
+  achieves a stop via a negative rate).
+- **`status`** → strikes + phase (`active`/`defused`/`exploded`, from `Bomb.HasDetonated` /
+  `TwitchBomb.IsSolved()`).
+- **`start_mission`** → the adapter performs the DMG UI launch, waits for the bomb to spawn, the
+  core builds the `ModuleRegistry`, and the response returns the generated composition.
 
-**2. Bridge dispatcher — `Bridge/BridgeServer.cs` (new).**
-Socket I/O runs on a background thread feeding a thread-safe inbound queue. A main-thread
-coroutine pump (Unity solvers are coroutine-bound) drains the queue and dispatches by request
-`type`. The outbound writer is lock-serialized and obeys the framing contract: **pushed event
-lines are written before the response that triggered them**; every response carries
-`id`/`ok`/`data`/`error`.
+### Framing & events
 
-**3. Action execution — single-act-in-flight.**
-The harness is turn-based and pauses the timer, so **exactly one `act` is ever live**. This
-collapses the otherwise-hard problem of correlating an async coroutine command back to a
-request `id`:
-- Snapshot `Bomb.NumStrikes` and the solved-module count before dispatch.
-- Synthesize the TP command string and route it through the existing command path.
-- Intercept the solver's `SendMessage` output during the in-flight window to capture a
-  rejection `reason`.
-- On command-coroutine completion, compute the result from the deltas:
-  solved-count increased → `success`; strikes increased → `strike`; neither, with rejection
-  output → `rejected` (reason = captured text). Result dict:
-  `{"result", "strikes", "bomb": "active"|"defused"|"exploded", "reason"?}`.
+The outbound writer is lock-serialized; **pushed event lines are written before the response that
+triggered them**. Lifecycle events (`strike`, `module_solved`, `bomb_defused`, `bomb_exploded`)
+are emitted from the act path (single-in-flight) and/or TP's existing notifications.
 
-The exact "command finished" hook in TP's command queue is an implementation-time lookup; the
-single-in-flight assumption is what makes any such hook sufficient.
+### Module identity & visible state
 
-**4. Observation serializers — `Bridge/Serializers/` (new).**
-- `BombSerializer`: `timer` (`Bomb.GetTimer().TimeRemaining`), `strikes` + `NumStrikesToLose`,
-  `serial`, `batteries`, `indicators` (`{label, lit}`), `ports`, and `modules`
-  (`{id, type, face, position, solved}`). Edgework comes from the widget queries TP's
-  `FillEdgework()` already uses — read structured fields directly rather than the
-  `EdgeworkText.text` blob.
-- `WiresSerializer`, `ButtonSerializer`, `KeypadSerializer`: each emits only that module's
-  human-visible state (wire colors; button color + label; keypad symbols).
-- **Module-id mapping:** the harness addresses modules by integer `id`; TP uses position codes.
-  Assign ids by enumeration order of solvable modules at spawn, recorded once and stable for
-  the run.
+Modules are enumerated from `TwitchGame.Instance.Modules` (`List<TwitchModule>`); integer ids are
+assigned by enumeration order at spawn and stable for the run. Per-module visible state, read by
+the adapter into DTOs:
+- **Wires** — `((WireSetComponent)m.BombComponent).wires` → wire colors.
+- **Button** — `((ButtonComponent)m.BombComponent).button` → button color + label text.
+- **Keypad** — `((KeypadComponent)m.BombComponent).buttons` → symbol identities (addressed 1–4).
 
-**5. Timer control — `timer` request → `TimerComponent.SetRateModifier(running ? 1f : 0f)`**
-(public API, recon-verified; `0` freezes the countdown without pausing the simulation).
+The exact color/label/symbol getters on those components are the thinnest unverified spots; they
+are confirmed when first compiled in Unity (Part C tasks name the candidate members).
 
-**6. Mission launch — `start_mission` request.**
-Carries a text mission spec. The bridge invokes DMG by reflection (the pattern TP's
-`DMGCommands.cs` already uses), waits for the bomb to finish spawning, then returns the
-generated module composition (ids/types/faces/positions) in the response `data` so the harness
-logs the exact bomb for reproducibility.
+### Edgework
 
-**7. Lifecycle events.**
-Reuse TP's existing strike/solve/defuse/explode hooks (subscribed in `TwitchGame`) to push
-`strike`, `module_solved`, `bomb_defused`, `bomb_exploded` event lines.
+`UnityBombView.ReadBomb()` reuses TP's widget queries (`TwitchBomb.QueryWidgets<T>(KMBombInfo.QUERYKEY_*)`):
+serial (`["serial"]`), batteries (`["numbatteries"]`), indicators (`["label"]`, `["on"]`→`lit`),
+ports (`["presentPorts"]`) — structured fields, **not** the `EdgeworkText.text` blob.
 
-### The leakage invariant (central, unchanged)
+## The leakage invariant (central, unchanged)
 
-Serializers describe only what a human at the bomb could see — never solution state. This is
-enforced as an **allowlist**: each serializer has a fixed, documented field set; a field not on
-the list cannot be emitted. The Python side guards it with per-module fixtures (the
-`test_module_observation_shows_wires_only` pattern), extended here to Button and Keypad.
+Serializers emit only what a human at the bomb could see — never solution state. Enforced as an
+**allowlist**: each serializer has a fixed, documented field set; a field not on the list cannot
+be emitted. Guarded three ways: the core serializer's allowlist unit tests (NUnit), the Python
+leakage fixtures, and a value cross-check in the live suite (observed wire colors etc. must match
+the generated bomb in `ktane.log`).
 
-## Architecture (harness side — testable in this repo)
+## Test architecture (option: two self-contained layers)
 
-The C# cannot run in CI, but the protocol surface it must honor can be exercised against the
-fake bridge. This plan adds:
+1. **C# bridge-core unit tests (NUnit, fast, no game).** Protocol round-trip, dispatch routing,
+   the act-result truth table, serializer shaping + allowlist, id assignment — all against an
+   in-memory `FakeBombView`. Real TDD. Added as a standalone test project (none exists today);
+   the core sources compile into both the mod and the test project.
+2. **Python harness tests (pytest vs `fake_bridge`).** Unchanged role: orchestrator, agents,
+   client. `fake_bridge.py` is extended to build multi-module bombs (Wires/Button/Keypad) from a
+   mission spec — the harness's fast double, **not** a substitute for testing the real bridge.
+3. **Live interaction suite (pytest, env-gated `BOMBENCH_LIVE_BRIDGE=1`, deterministic, no LLM).**
+   The one layer that exercises the Unity adapter — the real serializer reads, command routing,
+   timer, and DMG launch — which neither unit layer can touch. A **scripted-player** learns each
+   bomb's solution from the freshly-written `ktane.log` and asserts on the wire protocol. ~7
+   scenarios (per-module happy/error paths + a combined bomb); run before any benchmark batch.
+   Removing the LLM makes every failure unambiguously a code bug.
+4. **Model smoke test (env-gated, end-to-end).** A single cheap-model run, explicitly plumbing-only
+   — never a correctness gate for the bridge.
 
-**1. `start_mission` support.** `protocol.py` already lists the type; add `GameClient.start_mission(spec)`
-and a fake-bridge handler that builds a bomb from a (minimal) mission spec.
-
-**2. Extended fake bridge.** Today's `FakeBomb` is one hard-coded Wires module. Generalize it to
-hold multiple modules of types Wires/Button/Keypad, built from a mission spec, each with its own
-visible-state serializer and `act` semantics — mirroring what the real serializers will expose,
-so harness paths (multi-module observe, per-module act, mission launch) are covered before the
-mod exists.
-
-**3. Oracle integration harness.** A scripted (no-LLM) agent that reads the solution from an
-archived `ktane.log` and plays correct actions through a `GameClient`. Against the real bridge
-this separates plumbing bugs from model ability; in this repo it is unit-tested against the
-extended fake bridge (a known-solution bomb), with the real-bridge run as the handoff gate.
-
-## Testing strategy (write-blind)
-
-- **C# — review-only.** No in-repo build or unit tests. Correctness rests on: authoring against
-  the recon doc's verified APIs, the documented allowlist per serializer, and a **handoff
-  verification checklist** (build the DLL on a KTANE machine, install it, run the oracle test,
-  confirm timer pause and leakage by inspection). The checklist is part of the plan's final task.
-- **Python — full TDD**, as in the harness plan: `start_mission` client + protocol round-trip,
-  extended fake bridge with multi-module bombs, Button/Keypad leakage fixtures, and the oracle
-  harness unit-tested against a known-solution fake bomb. All tests stay offline.
+The minimal live matrix (per module type, fresh single-module DMG bomb so a failure localizes):
+`start_mission` composition; `observe` field set == allowlist **and** values cross-checked against
+`ktane.log`; correct `act` → `success` + `module_solved`/`bomb_defused` events before the response;
+wrong `act` → `strike`; garbage `act` → `rejected` (no strike); timer frozen between acts; plus one
+combined `1*Wires 1*Button 1*Keypad` bomb for id-mapping + full defusal.
 
 ## Risks & verification items
 
-- **Command-completion hook.** Capturing when a TP command coroutine finishes (to compute the
-  `act` result) needs the exact API in TP's command queue. Mitigated by single-act-in-flight,
-  but it is the first thing to confirm when a build machine is available.
-- **DMG reflection surface.** DMG is a separate mod invoked by reflection; its entry points must
-  be confirmed against the installed DMG version. Fallback: static KMMission assets (rejected for
-  v1 flexibility, but a known alternative).
-- **Module-id stability.** Enumeration-order ids must be stable across the observe/act lifecycle
-  of a single bomb; confirm spawn order is deterministic per run.
-- **Widget query completeness.** Structured edgework fields (batteries per holder, indicator
-  lit-state, port types) must come through the widget API, not the text blob; confirm field
-  availability on a real bomb.
-- **net35 / Mono build.** The DLL targets net35 and references non-redistributable game DLLs;
-  the build machine needs a local KTANE install. BouncyCastle is removable with the IRC transport.
+- **Visible-state getters** on `WireSetComponent`/`ButtonComponent`/`KeypadComponent` — exact
+  member names confirmed at first Unity compile; read only rendered state, never the solver answer.
+- **DMG launch preconditions** — UI-driven; the bridge must be on the DMG page and DMG must be
+  installed. Fallback: static KMMission asset by name.
+- **Timer freeze value** — `SetRateModifier(0f)` assumed to freeze; confirm in-game.
+- **Command completion for non-strike/non-solve commands** — `RespondToCommand` loops until
+  strike/solve; confirm a rejected/garbage command's coroutine still terminates promptly so `act`
+  returns. Single-in-flight bounds the risk.
+- **net35 build + Unity** — the mod targets net35 with game-DLL references; the NUnit test project
+  targets a modern framework and references only the POCO core + Newtonsoft.Json.
