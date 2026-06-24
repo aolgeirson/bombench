@@ -9,7 +9,7 @@ bombench is a benchmark harness for AI agents built on *Keep Talking and Nobody 
 Authoritative docs (read in this order when context is needed):
 - `docs/superpowers/specs/2026-06-11-bombench-design.md` — the design decisions and invariants
 - `docs/superpowers/plans/2026-06-11-bombench-harness.md` — the (completed) Python harness plan, including review amendments
-- `docs/superpowers/research/2026-06-11-tp-ktane-recon.md` — verified facts about the Twitch Plays KTANE codebase for the not-yet-built C# mod
+- `docs/superpowers/research/2026-06-11-tp-ktane-recon.md` — verified facts about the Twitch Plays KTANE codebase for the C# mod (now built; superseded on specifics by the in-tree source under `KtaneTwitchPlays/`)
 
 ## Commands
 
@@ -28,7 +28,7 @@ Pyright "Import could not be resolved" noise in editors means the editor isn't p
 
 ## Architecture
 
-Three processes, two trust domains. The Python harness (this repo) talks newline-delimited JSON over TCP to a game-side bridge (future C# fork of Twitch Plays KTANE). All benchmark logic is in Python; the mod is intentionally dumb (serialize state, execute commands, pause/resume timer).
+Three processes, two trust domains. The Python harness (this repo) talks newline-delimited JSON over TCP to a game-side bridge (C# fork of Twitch Plays KTANE, now built in `KtaneTwitchPlays/`). All benchmark logic is in Python; the mod is intentionally dumb (serialize state, execute commands, pause/resume timer).
 
 Flow of a run (`bombench/run.py` → `bombench/orchestrator.py`): rounds repeat [Expert's message → Defuser inner tool loop (`observe`/`act`/`send_message`/`end_session`) → Defuser's message → Expert reply] until defused, exploded, `end_session`, or caps. The bomb timer is paused except during `act` execution (turn-based by design).
 
@@ -38,9 +38,9 @@ Key structural facts that span multiple files:
 - **The event log is the single source of truth** (`bombench/events.py`, JSONL per run). Scoring (`bombench/score.py`) is a pure function over it. If new behavior happens at runtime, it must be emitted as an event; the scorer's expected field names are produced by emit calls in `orchestrator.py` and `agents.py` — keep them in sync. `action_result` is the canonical strike source; `game_event` strike rows are informational.
 - **Agents share a provider-neutral internal message format** documented at the top of `bombench/providers.py`; `to_openai_messages`/`to_anthropic_messages` convert it per provider (OpenRouter is the default route, Anthropic-direct the side route, chosen per agent in config). Two API-legality invariants are load-bearing: roles must alternate (hence `DefuserAgent._append_user_text` merges into a trailing user message), and every `tool_call` must get exactly one `tool_result` (hence "skipped: turn already ended" synthetic results for calls after a terminal tool call).
 - **Infrastructure failures abort unscored.** Bridge protocol violations, socket loss, and log-close failures propagate out of `execute_run`; nothing catches them to score a partial log. Agent failures (invalid commands, hitting caps) ARE scored outcomes. Don't blur this line with new error handling.
-- **The leakage rule:** observations (fake or real mod) may only contain what a human could see on the bomb — never solution state. `tests/fake_bridge.py` is the reference implementation and `test_module_observation_shows_wires_only` the pattern for guarding it.
+- **The leakage rule:** observations (fake or real mod) may only contain what a human could see on the bomb — never solution state. `tests/fake_bridge.py` is the reference implementation; `tests/test_leakage.py` guards it with exact-allowlist fixtures (Python side), mirrored by `BridgeCore.Tests/SerializerTests.cs` (C# side) — keep the two allowlists identical.
 
-### Wire contracts the future C# mod must honor
+### Wire contracts the C# mod honors
 
 These are encoded in `tests/fake_bridge.py` and consumed across `game_client.py`, `agents.py`, `score.py`:
 
@@ -50,13 +50,15 @@ These are encoded in `tests/fake_bridge.py` and consumed across `game_client.py`
 
 ## Continuing the project
 
-Completed: the entire Python harness (plan above, all 13 tasks, merged to master). Not yet built, in rough order:
+**Phase 1 — Python harness:** complete, merged to master. Includes the mod-support additions: `GameClient.start_mission`, a multi-module `tests/fake_bridge.py` (Wires/Button/Keypad from a mission spec), Button/Keypad/bomb leakage fixtures (`tests/test_leakage.py`), and the no-LLM `tests/scripted_player.py`.
 
-1. **The C# mod** (phase 2, needs its own design/plan): fork `github.com/samfundev/KtaneTwitchPlays` (MIT, active). The recon doc has the verified insertion point — replace the transport inside `Helpers/IRCConnection.cs` with a local TcpListener speaking the wire contract above, keeping `OnMessageReceived`/`SendMessage` signatures so all downstream solver code is untouched. Timer pause = `TimerComponent.SetRateModifier(0)` (public API). Edgework serialization can reuse `TwitchBomb.FillEdgework()`; per-module observation serializers (Wires, Button, Keypad for v1) must be written fresh, allowlist-tested against the leakage rule. Building the DLL needs a local KTANE install for game DLLs (net35; Linux/Mono works; don't touch GameObjects or you'll need the Unity 5.x editor).
-2. **Oracle integration test** (spec'd, blocked on the mod): scripted agent reads the solution from the archived `ktane.log` and plays it through the real bridge — separates plumbing bugs from model ability. Run before any benchmark batch.
-3. **`aborted` run path** (spec'd, unimplemented): on bridge crash/socket loss, emit `session_end{reason:"aborted"}` and exclude from aggregates. Deliberately deferred until a real bridge exists.
-4. **Manual PDF asset**: the Expert needs the real KTANE defusal manual (bombmanual.com); config key `expert.manual_pdf`. Verify PDF input works through OpenRouter for target models (Anthropic-direct supports it natively; fallback is page images).
-5. **Real-LLM smoke test** against the fake bridge (cheap OpenRouter model, Wires-only) to shake out provider plumbing before the mod lands.
-6. **Batch aggregation** (`score.py` currently scores one run; spec calls for CSV/markdown summaries across runs/seeds) and LLM retry/backoff in providers — both deferred from the harness plan.
+**Phase 2 — the C# bridge mod:** BUILT, in the nested repo `KtaneTwitchPlays/` (fork of `github.com/samfundev/KtaneTwitchPlays`, MIT — its own git, untracked by this repo). Spec `docs/superpowers/specs/2026-06-23-bombench-csharp-mod-design.md`, plan `docs/superpowers/plans/2026-06-23-bombench-csharp-mod.md`. Architecture: a **Unity-free POCO core** (`TwitchPlaysAssembly/Src/Bridge/Core/`, NUnit-tested via `BridgeCore.Tests/`) behind an `IBombView` seam, plus a thin **Unity adapter** (`Bridge/Unity/`); transport swapped inside `Helpers/IRCConnection.cs` (IRC/SSL → localhost TcpListener on `127.0.0.1:8765`).
+   - **Part B (POCO core):** done, on `KtaneTwitchPlays` master. `dotnet test BridgeCore.Tests` → 21 green.
+   - **Part C (Unity adapter):** done, on `KtaneTwitchPlays` master. Builds **headlessly via mono/msbuild — no Unity editor needed** (KTANE is installed locally; game DLLs resolve via the `GameFolder` msbuild property).
+   - **Part D (live in-game validation):** IN PROGRESS. The bridge is validated against the real game (observe / edgework / leakage allowlist / timer freeze / act success+rejected all confirmed). Four live-found fixes sit on branch **`bridge-partD-fix`** (NOT yet merged to `KtaneTwitchPlays` master), pending a final `bomb_defused` re-test. **Full state, install/repro steps, the open bug, and next steps: `docs/bridge-mod/HANDOFF.md`.**
+
+**Still open** (rough order): finish Part D (merge `bridge-partD-fix` after the `bomb_defused` re-test; then DMG `start_mission` + the live `tests/test_live_bridge.py` suite); the **`aborted` run path** (spec'd); the **manual PDF asset** (`expert.manual_pdf` — verify OpenRouter PDF input); a **real-LLM smoke test**; **batch aggregation** + LLM retry/backoff.
+
+**Caveat that broke a design assumption:** the plan to have the scripted-player "read the solution from `ktane.log`" does NOT hold for vanilla modules — KTANE's `Player.log` logs structure but not the answer. Use deterministic solvers (a Wires solver is in the handoff doc) or DMG seeded/known missions instead.
 
 Scoring formula (interim headline, constants at the top of `score.py`): defused `100 − 10·strikes`; otherwise `(solved/total)·50 − 5·strikes`. The event log retains everything needed to redefine metrics without re-running bombs — that property is the point of the design; don't trade it away.
