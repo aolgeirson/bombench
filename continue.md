@@ -30,6 +30,7 @@ the timer); all benchmark logic is in Python.
 
 | Doc | What it covers |
 |---|---|
+| **`TODO.md`** | **Living checklist** of done / in-progress / open across the whole project. Tick boxes as you go. |
 | `CLAUDE.md` | Project guide: architecture, invariants, wire contract, status, commands. |
 | `docs/superpowers/specs/2026-06-11-bombench-design.md` | Overall design + the load-bearing invariants. |
 | `docs/superpowers/plans/2026-06-11-bombench-harness.md` | Python harness plan (complete). |
@@ -54,11 +55,13 @@ Includes the mod-support **Part A** additions: `GameClient.start_mission`, multi
 - **Part C — Unity adapter** (`Bridge/Unity/`: `UnityBombView`, `BridgeServer`, `MissionLauncher`;
   transport swap in `Helpers/IRCConnection.cs`): done, on `KtaneTwitchPlays` master. Whole net35
   assembly compiles headlessly via mono.
-- **Part D — live in-game validation:** IN PROGRESS. The bridge has been driven against the real
-  running game. **Validated:** mod load, JSON framing, `observe` (bomb + all 3 modules), structured
-  edgework, leakage allowlist exact, module-id mapping, timer freeze/resume, `act` success +
-  rejected (with real rejection text), reconciler out-of-band `strike` events. Four fixes found
-  live are on branch **`bridge-partD-fix`** (see section 6).
+- **Part D — live in-game validation: DONE (2026-07-21).** The bridge has been driven end-to-end
+  against the real running game: a bridge `start_mission("1*Wires")` **launches via DMG, is solved,
+  and the final `act` emits `success` + `module_solved` + `bomb_defused`** (also `"3*Wires"`).
+  Earlier-validated: mod load, framing, `observe`, edgework, leakage allowlist, id-mapping, timer
+  freeze/resume, `act` success + rejected, out-of-band `strike` events. The four earlier fixes
+  (`84fb6614`) **plus** four live-DMG bring-up fixes are on **`bridge-partD-fix-live`** (`58166985`),
+  not yet merged to master. Full detail + reconciliation steps in `docs/bridge-mod/HANDOFF.md`.
 
 ## 5. Decisions made (and why)
 
@@ -107,16 +110,21 @@ Everything is local; nothing pushed to any remote.
 
 ## 7. What needs to be done (priority order)
 
-1. **Finish Part D.** Re-verify fix `84fb6614` → `bomb_defused` (repro in HANDOFF "NEXT STEPS"),
-   then `git checkout master && git merge --ff-only bridge-partD-fix` in `KtaneTwitchPlays`, rebuild,
-   re-swap the DLL.
-2. **DMG `start_mission` + full live suite.** Install DMG; validate `MissionLauncher`'s UI launch;
-   run `tests/test_live_bridge.py` end-to-end (env-gated by `BOMBENCH_LIVE_BRIDGE=1`).
-3. **`aborted` run path** (spec'd): on bridge crash/socket loss emit `session_end{reason:"aborted"}`
-   and exclude from aggregates.
-4. **Manual PDF asset** (`expert.manual_pdf`): real KTANE manual; verify OpenRouter PDF input.
-5. **Real-LLM smoke test** (cheap model, Wires-only) to shake out provider plumbing.
-6. **Batch aggregation** (CSV/markdown across runs/seeds) + LLM retry/backoff in `providers.py`.
+Living checklist is now **`TODO.md`** (root) — this is the short version.
+
+1. **Reconcile the C# branch** (bookkeeping): prune the stale `71c3b9d8` worktree, fast-forward
+   `bridge-partD-fix` → `bridge-partD-fix-live` (`58166985`), merge to `KtaneTwitchPlays` master,
+   restore the stashed master artifacts. Steps in HANDOFF "Reconciliation".
+2. **Real run end-to-end against the live bridge.** The orchestrator now calls `start_mission`
+   first; drive a full Defuser/Expert run on a live DMG bomb.
+3. **Manual PDF asset** (`assets/manual.pdf`, present): verify OpenRouter PDF input (gated
+   `tests/test_manual_pdf_live.py`).
+4. **Real-LLM smoke test** (cheap model, Wires-only; gated `tests/test_smoke_live_llm.py`).
+5. **Widen the live suite beyond Wires** (Button/Keypad solvers) — see HANDOFF NEXT STEPS.
+
+**Done this session (2026-07-21):** Part D live validation + DMG launch; `aborted` run path;
+DMG wiring in the run flow; batch aggregation + `end_session` scoring fix; observe-loop cap;
+provider retry/backoff. See `TODO.md`.
 
 ## 8. How to work in this repo (agent notes)
 

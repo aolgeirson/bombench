@@ -1,0 +1,19 @@
+[run]
+# Raw Dynamic Mission Generator (DMG) spec, passed straight to start_mission.
+# Examples: "1*Wires", "1*Wires 1*Button 1*Keypad time:5:00", "3*Wires".
+mission = "1*Wires"
+max_rounds = 20
+max_actions_per_round = 10
+bridge_host = "127.0.0.1"
+bridge_port = 8765
+
+[defuser]
+# OpenRouter route for both agents (only OPENROUTER_API_KEY is required).
+# Set your own model; these are cheap placeholders for smoke testing.
+provider = "openrouter"
+model = "deepseek/deepseek-chat"
+
+[expert]
+provider = "openrouter"
+model = "openai/gpt-4o-mini"
+manual_pdf = "assets/manual.pdf"

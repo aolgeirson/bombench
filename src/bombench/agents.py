@@ -85,6 +85,13 @@ class TurnOutcome:
     text: str | None = None
 
 
+# AI: observe/empty-reply loops don't spend the act budget (observing is free by
+# design — timer paused, turn-based), but they must still terminate. This bounds
+# total LLM calls per turn as a generous multiple of the act budget so a model
+# that only ever observes can't loop forever making API calls.
+_ITERATIONS_PER_ACTION = 4
+
+
 class DefuserAgent(BaseAgent):
     """Plays the bomb through tool calls; owns the inner observe/act loop."""
 
@@ -110,7 +117,12 @@ class DefuserAgent(BaseAgent):
                 else "No message from the Expert. Observe the bomb and proceed.")
         self._append_user_text(text)
         actions = 0
+        iterations = 0
+        max_iterations = self.max_actions * _ITERATIONS_PER_ACTION
         while True:
+            iterations += 1
+            if iterations > max_iterations:
+                return TurnOutcome("capped")
             completion = self._complete(round, tools=DEFUSER_TOOLS)
             if not completion.tool_calls:
                 # Plain text goes nowhere; nudge once and count it against the cap

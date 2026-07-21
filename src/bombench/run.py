@@ -7,6 +7,7 @@ Assumes the game-side bridge is already listening (real mod or fake).
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 from datetime import datetime, timezone
@@ -71,9 +72,12 @@ def main() -> None:
     config_path = Path(sys.argv[1])
     config = RunConfig.from_toml(config_path)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+    # AI: the mission is now a raw DMG spec (e.g. "1*Wires time:5:00"); slug the
+    # spec chars (* : whitespace) so they don't leak into the run-dir path.
+    mission_slug = re.sub(r"[^A-Za-z0-9]+", "-", config.mission).strip("-")
     run_dir = (
         Path("runs")
-        / f"{stamp}_{config.mission}_{config.defuser.model.replace('/', '-')}"
+        / f"{stamp}_{mission_slug}_{config.defuser.model.replace('/', '-')}"
     )
     result = execute_run(
         config,

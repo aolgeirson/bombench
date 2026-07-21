@@ -1,10 +1,12 @@
 import json
 
+import httpx
+import openai
 import pytest
 
-from bombench.providers import (Completion, ToolCall, make_provider,
-                                to_anthropic_messages, to_openai_messages,
-                                to_openai_tools)
+from bombench.providers import (Completion, OpenRouterProvider, ProviderError,
+                                ToolCall, make_provider, to_anthropic_messages,
+                                to_openai_messages, to_openai_tools)
 
 
 def test_anthropic_tool_call_and_result():
@@ -101,3 +103,74 @@ def test_anthropic_text_only_round_trip():
 def test_make_provider_rejects_unknown():
     with pytest.raises(ValueError, match="unknown provider"):
         make_provider("watson", "elementary-1")
+
+
+def _rate_limit_error() -> openai.RateLimitError:
+    req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    resp = httpx.Response(429, request=req)
+    return openai.RateLimitError("rate limited", response=resp, body=None)
+
+
+def _ok_body() -> dict:
+    return {"id": "x", "object": "chat.completion",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                          "message": {"role": "assistant", "content": "ok",
+                                      "tool_calls": None}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+
+def _mount_transport(provider, handler) -> dict:
+    """Replace the provider's httpx transport so the real SDK retry loop runs."""
+    import httpx
+    calls = {"n": 0}
+
+    def wrapped(request):
+        calls["n"] += 1
+        return handler(request)
+
+    provider.client._client = httpx.Client(transport=httpx.MockTransport(wrapped))
+    return calls
+
+
+def test_provider_error_subclasses_infrastructure():
+    from bombench.errors import InfrastructureError
+    assert issubclass(ProviderError, InfrastructureError)
+
+
+def test_provider_max_retries_configured():
+    provider = OpenRouterProvider(model="test", api_key="fake", max_retries=4)
+    assert provider.client.max_retries == 4
+
+
+def test_provider_error_on_persistent_failure(monkeypatch):
+    provider = OpenRouterProvider(model="test", api_key="fake", max_retries=1)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    def always_429(request):
+        return httpx.Response(429, text="rate limited", request=request)
+
+    calls = _mount_transport(provider, always_429)
+
+    with pytest.raises(ProviderError):
+        provider.complete(system="S", messages=[{"role": "user", "content": [
+            {"type": "text", "text": "hi"}]}])
+    assert calls["n"] == 2  # initial attempt + 1 retry
+
+
+def test_provider_retries_then_succeeds(monkeypatch):
+    provider = OpenRouterProvider(model="test", api_key="fake", max_retries=3)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    def fail_twice_then_200(request):
+        if fail_twice_then_200.n < 2:
+            fail_twice_then_200.n += 1
+            return httpx.Response(429, text="rate limited", request=request)
+        return httpx.Response(200, json=_ok_body(), request=request)
+    fail_twice_then_200.n = 0
+
+    calls = _mount_transport(provider, fail_twice_then_200)
+
+    completion = provider.complete(system="S", messages=[{"role": "user", "content": [
+        {"type": "text", "text": "hi"}]}])
+    assert completion.text == "ok"
+    assert calls["n"] == 3  # two failures + one success

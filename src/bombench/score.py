@@ -29,6 +29,9 @@ def score_run(run_dir: Path) -> dict:
                   if e.type == "action_result" and e.data["result"] == "strike")
     solved = sum(1 for e in events
                  if e.type == "game_event" and e.data["event"] == "module_solved")
+    if end == "aborted":
+        return {"score": None, "end": "aborted", "strikes": strikes,
+                "solved_modules": solved, "total_modules": total}
     if end == "defused":
         score = DEFUSED_BASE - DEFUSED_STRIKE_PENALTY * strikes
     else:

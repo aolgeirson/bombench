@@ -7,11 +7,49 @@ validation). Companion to the spec/plan under `docs/superpowers/`.
 
 - **Part B (POCO core)** and **Part C (Unity adapter)** are done and on `KtaneTwitchPlays`
   master (`1d4deaf2`). The whole net35 assembly compiles headlessly; `dotnet test BridgeCore.Tests` → 21 green.
-- **Part D (live)** is IN PROGRESS. The bridge has been driven against the real running game
-  and the core is validated. Four fixes found during live testing live on branch
-  **`bridge-partD-fix`** (4 commits ahead of master, **not merged**). The last fix
-  (`bomb_defused` on the final-module solve) is built + installed but its in-game re-test was
-  interrupted — that is the one remaining check before merging.
+- **Part D (live): DONE (2026-07-21).** The bridge has been driven end-to-end against the real
+  running game: a bridge `start_mission("1*Wires")` **launches via DMG, is solved by the
+  deterministic solver, and the final-module `act` emits `success` + `module_solved` +
+  `bomb_defused`** — no crash. `"3*Wires"` multi-module defuse also passes. The env-gated
+  `tests/test_live_bridge.py` DMG tests are green under `BOMBENCH_LIVE_BRIDGE=1`.
+- **Branch state:** the four earlier fixes (`84fb6614`) **plus** four live-DMG bring-up fixes
+  are committed on **`bridge-partD-fix-live`** (`58166985`). Not yet merged to master — see
+  "Reconciliation" below. The old `bridge-partD-fix` (`84fb6614`) is held by a stale worktree
+  from another job (`.claude/jobs/71c3b9d8/tmp/ktane-partD-fix`).
+
+## Live-DMG bring-up — what was found & fixed (2026-07-21)
+
+Driving the real game surfaced four more bugs (all fixed in `58166985`, all verified live):
+
+1. **`MissionLauncher` hung forever.** The setup-room root page is named `PageOne` live (no
+   `(Clone)`); the exact-match nav loop never exited and spun `HandleCancel()` (NRE each frame).
+   Fix: match `PageOne`/`Home` by prefix, cap the cancel loop, only cancel when a page can be
+   popped, guard null InputField/Run button, log the live page name.
+2. **A launch failure hung the harness.** `Dispatcher.start_mission` is a coroutine and the
+   driver (`BridgeServer`) has no catch, so a throw sent no response. Fix: step `MoveNext` in a
+   try/catch and send `Protocol.Error` on throw.
+3. **No-bomb `observe` crashed** (`Bombs[0]` → ArgumentOutOfRange). Fix: `ReadBomb` returns a
+   clean terminal readout when the bomb is gone; `Phase` is `"none"` for a never-started bomb.
+4. **`SetTimerRunning` crashed on the final solve.** A winning `act` clears `Bombs` and the
+   harness calls `set_timer(False)` right after — `Bombs[0]` threw and would have mis-scored a
+   defusal as `aborted`. Fix: no-op when the bomb is gone.
+
+**Third-party gotcha (not our code):** DMG's `RunInteract` → Mod Selector
+`ProfileManager.GetActiveDisableList` throws `ArgumentNullException` (Intersect null `first`)
+when there is **no valid active Mod Selector profile** — the DMG Run button flashes red and
+nothing launches, for any spec. Fix: create/activate any profile in the in-game Mod Selector.
+
+## Reconciliation (bookkeeping, not yet done)
+
+1. Prune the stale worktree: `git -C KtaneTwitchPlays worktree prune` (removes the dead
+   `71c3b9d8` registration if its dir is gone; else `git worktree remove --force <path>`).
+2. `git -C KtaneTwitchPlays branch -f bridge-partD-fix bridge-partD-fix-live`, then
+   `git checkout master && git merge --ff-only bridge-partD-fix-live` (fast-forwards master past
+   `84fb6614` + `58166985`). Rebuild + re-swap the DLL is already current (installed build IS
+   `58166985`).
+3. Restore the stashed master artifacts: after `git checkout master`, `git stash pop` (stash
+   "bombench-session: unity-editor artifacts before partD-fix-live" — Unity-editor `.meta`/
+   `ProjectSettings` noise, not real changes).
 
 ## Build (headless, no Unity editor)
 
@@ -96,23 +134,15 @@ Each was a real bug the headless build + reviews missed:
 
 ## NEXT STEPS
 
-1. **Re-verify the teardown fix (`84fb6614`) → `bomb_defused`.** Relaunch KTANE (loads the current
-   DLL), start a 3-module Freeplay bomb that includes a **Wires** module, Connect. A human solves
-   the two non-Wires modules; the harness cuts the Wires last (so the *act path* is the final
-   solve) and should receive `result:success` + a single `module_solved` + `bomb_defused`.
-   Freeplay is min-3-modules and random vanilla, so a 1-module Wires bomb isn't available — hence
-   the human-solves-the-rest split. The probe used during the session is reproducible from the
-   Wires solver below + `tests/scripted_player.py`.
-2. **Merge `bridge-partD-fix` into `KtaneTwitchPlays` master** once (1) passes:
-   `cd KtaneTwitchPlays && git checkout master && git merge --ff-only bridge-partD-fix`, rebuild,
-   re-swap the DLL.
-3. **DMG `start_mission`** (deferred by choice): install Dynamic Mission Generator from the
-   Workshop, then validate `MissionLauncher` (it drives the DMG page UI via `PageNavigation`
-   reflection — confirm page navigation works live). With DMG, a `1*Wires`-style mission gives a
-   fully bridge-solvable bomb and enables the full **`tests/test_live_bridge.py`** suite end-to-end.
-4. **`_solution_from_log` is unworkable for vanilla** (Player.log has no answers). Either keep
-   deterministic solvers in the live harness, or use DMG seeded/known missions. Update the
-   live-suite test accordingly.
+1. **Reconciliation** (see the "Reconciliation" section above): prune the stale worktree,
+   fast-forward `bridge-partD-fix` → `bridge-partD-fix-live`, merge to master, restore the stash.
+   The installed DLL is already `58166985`, so no rebuild is needed for the merge itself.
+2. **Widen the live suite beyond Wires.** `test_live_bridge.py` uses all-Wires bombs because the
+   deterministic solver only covers Wires. To exercise Button/Keypad live, add solvers or drive
+   those via a human/scripted step. `_solution_from_log` remains unworkable for vanilla (Player.log
+   has no answers) — keep deterministic solvers or use DMG seeded/known missions.
+3. **Back in the Python harness:** wire a real run end-to-end against the live bridge (the
+   orchestrator now calls `start_mission` first), then the manual-PDF + real-LLM smoke tests.
 
 ## Wires solver (deterministic — used in place of log-derived solutions)
 

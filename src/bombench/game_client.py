@@ -5,10 +5,11 @@ from __future__ import annotations
 import socket
 from typing import Any
 
+from bombench.errors import InfrastructureError
 from bombench.protocol import GameEvent, Request, parse_line
 
 
-class GameError(Exception):
+class GameError(InfrastructureError):
     """Bridge-level failure (refused request, protocol violation, lost connection)."""
 
 

@@ -18,6 +18,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from bombench.errors import InfrastructureError
+
+
+class ProviderError(InfrastructureError):
+    """Persistent LLM API failure after the SDK exhausts its built-in retries."""
+
 
 @dataclass
 class ToolCall:
@@ -105,18 +111,27 @@ def to_openai_tools(tools: list[dict]) -> list[dict]:
 class OpenRouterProvider(Provider):
     """Default route: any model via OpenRouter's OpenAI-compatible API."""
 
-    def __init__(self, model: str, api_key: str | None = None):
+    def __init__(self, model: str, api_key: str | None = None,
+                 max_retries: int = 4):
         from openai import OpenAI
         self.model = model
         self.client = OpenAI(base_url="https://openrouter.ai/api/v1",
-                             api_key=api_key or os.environ["OPENROUTER_API_KEY"])
+                             api_key=api_key or os.environ["OPENROUTER_API_KEY"],
+                             max_retries=max_retries)
 
     def complete(self, *, system, messages, tools=None) -> Completion:
+        import openai
         kwargs: dict[str, Any] = {"model": self.model,
                                   "messages": to_openai_messages(system, messages)}
         if tools:
             kwargs["tools"] = to_openai_tools(tools)
-        resp = self.client.chat.completions.create(**kwargs)
+        try:
+            resp = self.client.chat.completions.create(**kwargs)
+        except (openai.RateLimitError, openai.APIConnectionError,
+                openai.APITimeoutError, openai.InternalServerError,
+                openai.APIError) as exc:
+            raise ProviderError(
+                f"OpenRouter LLM call failed after retries: {exc}") from exc
         msg = resp.choices[0].message
         calls = [ToolCall(id=c.id, name=c.function.name, args=json.loads(c.function.arguments))
                  for c in (msg.tool_calls or [])]
@@ -128,18 +143,27 @@ class OpenRouterProvider(Provider):
 class AnthropicProvider(Provider):
     """Side route: Anthropic SDK direct (no OpenRouter fee on frontier models)."""
 
-    def __init__(self, model: str, api_key: str | None = None):
+    def __init__(self, model: str, api_key: str | None = None,
+                 max_retries: int = 4):
         import anthropic
         self.model = model
-        self.client = anthropic.Anthropic(api_key=api_key)  # env ANTHROPIC_API_KEY fallback
+        self.client = anthropic.Anthropic(api_key=api_key,  # env ANTHROPIC_API_KEY fallback
+                                          max_retries=max_retries)
 
     def complete(self, *, system, messages, tools=None) -> Completion:
+        import anthropic
         kwargs: dict[str, Any] = {"model": self.model, "max_tokens": 4096,
                                   "system": system,
                                   "messages": to_anthropic_messages(messages)}
         if tools:
             kwargs["tools"] = tools  # already Anthropic-native
-        resp = self.client.messages.create(**kwargs)
+        try:
+            resp = self.client.messages.create(**kwargs)
+        except (anthropic.RateLimitError, anthropic.APIConnectionError,
+                anthropic.APITimeoutError, anthropic.InternalServerError,
+                anthropic.OverloadedError, anthropic.APIError) as exc:
+            raise ProviderError(
+                f"Anthropic LLM call failed after retries: {exc}") from exc
         text = "".join(b.text for b in resp.content if b.type == "text")
         calls = [ToolCall(id=b.id, name=b.name, args=b.input)
                  for b in resp.content if b.type == "tool_use"]

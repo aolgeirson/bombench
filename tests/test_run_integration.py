@@ -9,7 +9,7 @@ from tests.fake_provider import FakeProvider
 
 CONFIG_TEMPLATE = """\
 [run]
-mission = "wires_v1"
+mission = "1*Wires"
 max_rounds = 10
 max_actions_per_round = 10
 bridge_port = {port}

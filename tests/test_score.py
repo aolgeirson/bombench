@@ -44,3 +44,13 @@ def test_any_defusal_beats_any_failure(tmp_path):
     (tmp_path / "b").mkdir()
     failed = write_fixture(tmp_path / "b", end="capped", strikes=0, solved=2, total=2)
     assert score_run(defused)["score"] > score_run(failed)["score"]
+
+
+def test_aborted_returns_null_score(tmp_path):
+    run_dir = write_fixture(tmp_path, end="aborted", strikes=1, solved=0, total=2)
+    result = score_run(run_dir)
+    assert result["end"] == "aborted"
+    assert result["score"] is None
+    assert result["strikes"] == 1
+    assert result["solved_modules"] == 0
+    assert result["total_modules"] == 2

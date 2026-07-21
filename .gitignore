@@ -3,3 +3,9 @@ __pycache__/
 .venv/
 runs/
 .pytest_cache/
+
+# Bomb defusal manual (large binary, user-provided; example config references the path)
+assets/manual.pdf
+
+# Live game log copies pulled in for debugging (not source)
+ktane.log

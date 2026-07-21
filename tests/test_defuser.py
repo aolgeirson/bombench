@@ -111,6 +111,35 @@ def test_no_consecutive_user_messages_after_capped_turn(tmp_path, game):
     log.close()
 
 
+def test_observe_only_loop_is_capped(tmp_path, game):
+    """A model that only calls observe (never acts/messages) must still hit the
+    cap and end the turn — not loop forever making LLM calls. Guards the
+    latent hang exposed by the real-LLM smoke test."""
+    observe = Completion(tool_calls=[ToolCall("c1", "observe", {})])
+
+    class _CountingProvider(FakeProvider):
+        def __init__(self, limit):
+            super().__init__([])
+            self.limit = limit
+            self.count = 0
+
+        def complete(self, **kwargs):
+            self.count += 1
+            if self.count > self.limit:
+                raise AssertionError(
+                    f"observe-loop not capped: made {self.count} LLM calls")
+            return observe
+
+    provider = _CountingProvider(limit=20)
+    log = EventLog(tmp_path / "events.jsonl")
+    agent = DefuserAgent("defuser", provider, DEFUSER_SYSTEM, log,
+                         game, max_actions_per_round=4)
+    outcome = agent.take_turn(None, round=1)
+    assert outcome == TurnOutcome("capped", None)
+    assert game.observe()["state"] == "active"
+    log.close()
+
+
 def test_calls_after_terminal_tool_are_skipped(tmp_path, game):
     agent, log = make_defuser(tmp_path, game, [
         Completion(tool_calls=[
