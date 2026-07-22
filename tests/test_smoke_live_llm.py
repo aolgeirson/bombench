@@ -33,7 +33,7 @@ from tests.fake_bridge import FakeBridgeServer
 
 CONFIG_TEMPLATE = """\
 [run]
-mission = "wires_v1"
+mission = "1*Wires"
 max_rounds = 6
 max_actions_per_round = 8
 bridge_port = {port}

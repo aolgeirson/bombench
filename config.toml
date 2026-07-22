@@ -1,0 +1,21 @@
+[run]
+# Raw DMG spec launched via start_mission. A single Wires module = a fully
+# bridge-solvable bomb. The bomb timer is paused except during act (turn-based),
+# so slow LLM turns won't detonate on time.
+mission = "1*Wires"
+max_rounds = 20
+max_actions_per_round = 10
+bridge_host = "127.0.0.1"
+bridge_port = 8765
+
+[defuser]
+# Sees/operates the bomb via tools; never sees the manual.
+provider = "openrouter"
+model = "openai/gpt-4o-mini"
+
+[expert]
+# Holds the manual PDF; never sees the bomb. Requires a model that accepts PDF
+# input over OpenRouter (verified by tests/test_manual_pdf_live.py).
+provider = "openrouter"
+model = "openai/gpt-4o-mini"
+manual_pdf = "assets/manual.pdf"
