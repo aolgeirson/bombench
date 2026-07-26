@@ -67,7 +67,17 @@ DMG's `RunInteract` → Mod Selector `ProfileManager.GetActiveDisableList` throw
 3. Relaunch KTANE (a new DLL loads only at process start); in the setup room press **Connect** on the IRC holdable. Confirm: `ss -Htln | grep '127.0.0.1:8765 '` (never TCP-probe — single-client accept).
 4. `BOMBENCH_LIVE_BRIDGE=1 uv run pytest tests/test_live_bridge.py -v`.
 
-## 4. Cross-cutting invariants (don't regress — see `CLAUDE.md`)
+## 4. Eval suite
+
+- [x] **Graded suite (T0–T2) committed** in `configs/suite/` (7 configs) + batch runner `src/bombench/suite.py` (`configs × reps → runs/ → summary.csv/.md`, with `--reps`/`--defuser-model`/`--expert-model` overrides) + `tests/test_suite.py`. Limited to Wires/Button/Keypad — the only modules the bridge serializes.
+  - **T0 diagnostic** (×10): `1*Wires`, `1*Button`, `1*Keypad` — per-module skill in isolation.
+  - **T1 repetition** (×10): `3*Wires`, `3*Button`, `3*Keypad` — addressing + consistency.
+  - **T2 mixed** (×20): `1*Wires 1*Button 1*Keypad` — the headline number.
+  - Run: `uv run python -m bombench.suite configs/suite --reps 1` (bridge up + active Mod Selector profile). Metrics per config via `aggregate.py`: defusal rate, mean score, mean strikes, mean solved-fraction.
+- [ ] **Expand module coverage** (needs a bridge serializer + leakage fixtures per module): **Simon Says** (multi-turn), **Who's on First** (language grounding), **Memory** (stateful), then Complicated Wires / Morse / Wire Sequences / Password / Maze.
+- [ ] **Run the suite live** end-to-end for real results (never done for T1/T2 yet).
+
+## 5. Cross-cutting invariants (don't regress — see `CLAUDE.md`)
 
 - [x] Information asymmetry enforced by the **orchestrator**, not prompts (Expert only ever gets the Defuser's message string).
 - [x] **Event log is the single source of truth**; scoring is a pure function over it.

@@ -1,11 +1,14 @@
 [run]
 # Raw Dynamic Mission Generator (DMG) spec, passed straight to start_mission.
-# Examples: "1*Wires", "1*Wires 1*Button 1*Keypad time:5:00", "3*Wires".
+# Examples: "1*Wires", "1*Wires 1*BigButton 1*Keypad time:5:00", "3*Wires".
 mission = "1*Wires"
 max_rounds = 20
 max_actions_per_round = 10
 bridge_host = "127.0.0.1"
 bridge_port = 8765
+# Seconds to wait for any single bridge reply before aborting the run. A hung
+# launch (e.g. the game isn't in the setup room) would otherwise block forever.
+bridge_timeout = 120.0
 
 [defuser]
 # OpenRouter route for both agents (only OPENROUTER_API_KEY is required).

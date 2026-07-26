@@ -18,7 +18,7 @@ def test_wires_observation_is_exactly_allowlisted():
 
 
 def test_button_observation_is_exactly_allowlisted():
-    assert set(FakeBomb("1*Button").observe(1)) == BUTTON_ALLOWED
+    assert set(FakeBomb("1*BigButton").observe(1)) == BUTTON_ALLOWED
 
 
 def test_keypad_observation_is_exactly_allowlisted():
@@ -30,14 +30,14 @@ def test_bomb_observation_is_exactly_allowlisted():
 
 
 def test_bomb_module_entries_carry_identity_only():
-    mods = FakeBomb("1*Wires 1*Button 1*Keypad").observe()["modules"]
+    mods = FakeBomb("1*Wires 1*BigButton 1*Keypad").observe()["modules"]
     assert mods  # non-empty
     for m in mods:
         assert set(m) == MODULE_ENTRY_ALLOWED
 
 
 def test_no_solution_attribute_leaks():
-    bomb = FakeBomb("1*Wires 1*Button 1*Keypad")
+    bomb = FakeBomb("1*Wires 1*BigButton 1*Keypad")
     for module_id in (1, 2, 3):
         obs = bomb.observe(module_id)
         assert not any("correct" in k or "answer" in k for k in obs)

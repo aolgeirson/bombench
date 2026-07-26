@@ -20,7 +20,7 @@ from bombench.game_client import GameClient
 from bombench.orchestrator import Orchestrator
 from bombench.prompts import DEFUSER_SYSTEM, EXPERT_SYSTEM
 from bombench.providers import Provider, make_provider
-from bombench.score import score_run
+from bombench.score import score_run, write_summary
 
 
 def execute_run(
@@ -33,7 +33,7 @@ def execute_run(
     run_dir.mkdir(parents=True)
     shutil.copy(config_path, run_dir / "config.toml")
     log = EventLog(run_dir / "events.jsonl")
-    game = GameClient(config.bridge_host, config.bridge_port)
+    game = GameClient(config.bridge_host, config.bridge_port, config.bridge_timeout)
     defuser = DefuserAgent(
         "defuser",
         defuser_provider,
@@ -65,7 +65,9 @@ def execute_run(
             log.close()
         finally:
             game.close()
-    return score_run(run_dir)
+    result = score_run(run_dir)
+    write_summary(run_dir, result)
+    return result
 
 
 def main() -> None:

@@ -34,6 +34,23 @@ Driving the real game surfaced four more bugs (all fixed in `58166985`, all veri
    harness calls `set_timer(False)` right after — `Bombs[0]` threw and would have mis-scored a
    defusal as `aborted`. Fix: no-op when the bomb is gone.
 
+## Multi-bomb suite fix (2026-07-22) — NOT YET BUILT/VERIFIED
+
+**Symptom:** running a suite (many bombs, one bridge) hung after the *first* defusal.
+**Cause:** `MissionLauncher.LaunchViaDmg` requires the setup room, but a finished bomb leaves
+the game in `KMGameInfo.State.PostGame` (results screen) — it only auto-returns to Setup on a
+training-mode explosion (`TwitchGame.DelayBombResult`). So the second `start_mission`'s DMG
+navigation never found `PageNavigation` and blocked.
+**Fix:** new `MissionLauncher.EnsureSetupRoom()`, called first in `UnityBombView.StartMission`.
+Mirrors TP's own `RunMissionCoroutine` (GlobalCommands.cs): if in `PostGame`, press
+`PostGameCommands.Continue()`; if in `Gameplay` (a mid-bomb abort), `ReturnToSetupState()`;
+poll to `Setup` under a 30s deadline. No-op on a fresh start (already Setup), so first launches
+are unchanged.
+**Status:** code only. Could **not** compile here — this box's `msbuild`/Mono (6.12) crashes at
+startup (`System.Native` `GetRandomBytes` DllNotFoundException), unrelated to the change.
+**TODO:** rebuild the DLL (see Build section), re-swap it in, then run a ≥2-rep suite against
+the live bridge to confirm bomb 2+ launches. Also confirm the abort-recovery (`Gameplay`) branch.
+
 **Third-party gotcha (not our code):** DMG's `RunInteract` → Mod Selector
 `ProfileManager.GetActiveDisableList` throws `ArgumentNullException` (Intersect null `first`)
 when there is **no valid active Mod Selector profile** — the DMG Run button flashes red and

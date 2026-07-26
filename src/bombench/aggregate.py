@@ -98,6 +98,27 @@ def _write_csv(rows: list[dict], path: Path) -> None:
             writer.writerow(row)
 
 
+def _leaderboard(rows: list[dict]) -> list[dict]:
+    """Per-model rollup over scored rows, best mean_score first.
+
+    Grouped by the (defuser) ``model`` column. Aborted runs carry no score and
+    are absent from ``rows``, so counts here are over scored runs only.
+    """
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        groups.setdefault(r["model"], []).append(r)
+    board = [{
+        "model": model,
+        "runs": len(grp),
+        "defused": sum(1 for r in grp if r["end"] == "defused"),
+        "mean_score": mean(r["score"] for r in grp),
+        "mean_strikes": mean(r["strikes"] for r in grp),
+        "mean_solved": mean(r["solved"] for r in grp),
+    } for model, grp in groups.items()]
+    board.sort(key=lambda g: g["mean_score"], reverse=True)
+    return board
+
+
 def _render_markdown(summary: dict) -> str:
     lines = ["# Benchmark summary", ""]
     lines.append("| run | timestamp | mission | model | end | strikes | solved | total | score |")
@@ -123,6 +144,22 @@ def _render_markdown(summary: dict) -> str:
         f"- mean_solved_modules: {summary['mean_solved_modules']:.3f}",
         "",
     ])
+    board = _leaderboard(summary["rows"])
+    if len(board) > 1:
+        lines.extend([
+            "## Per-model leaderboard",
+            "",
+            "_Over scored runs (aborted runs excluded)._",
+            "",
+            "| model | runs | defused | mean_score | mean_strikes | mean_solved |",
+            "|---|---|---|---|---|---|",
+        ])
+        for g in board:
+            lines.append(
+                f"| {g['model']} | {g['runs']} | {g['defused']} | "
+                f"{g['mean_score']:.3f} | {g['mean_strikes']:.3f} | "
+                f"{g['mean_solved']:.3f} |")
+        lines.append("")
     return "\n".join(lines)
 
 

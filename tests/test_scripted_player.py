@@ -24,7 +24,7 @@ def test_player_defuses_single_wires(connect):
 
 
 def test_player_defuses_multi_module_bomb(connect):
-    client = connect("1*Wires 1*Button 1*Keypad")
+    client = connect("1*Wires 1*BigButton 1*Keypad")
     assert play_solution(client, {1: ["cut 3"], 2: ["tap"], 3: ["press 2 4 1 3"]}) == "defused"
 
 

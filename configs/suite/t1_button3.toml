@@ -1,0 +1,23 @@
+# bombench eval suite — T1 repetition. Three Buttons: repeated conditional interactions.
+# Run individually: uv run python -m bombench.run configs/suite/t1_button3.toml
+# Or as part of the suite: uv run python -m bombench.suite configs/suite
+
+[suite]
+tier = "T1 repetition"
+reps = 10
+
+[run]
+mission = "3*BigButton"
+max_rounds = 20
+max_actions_per_round = 10
+bridge_host = "127.0.0.1"
+bridge_port = 8765
+
+[defuser]
+provider = "openrouter"
+model = "openai/gpt-4o-mini"
+
+[expert]
+provider = "openrouter"
+model = "openai/gpt-4o-mini"
+manual_pdf = "assets/manual.pdf"

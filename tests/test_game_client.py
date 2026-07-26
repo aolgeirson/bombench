@@ -1,3 +1,6 @@
+import socket
+import threading
+
 import pytest
 
 from bombench.game_client import GameClient, GameError
@@ -46,3 +49,20 @@ def test_start_mission_returns_composition(client):
     data = client.start_mission("1*Wires time:5:00")
     assert [m["type"] for m in data["modules"]] == ["wires"]
     assert data["modules"][0]["id"] == 1
+
+
+def test_read_timeout_raises_game_error():
+    # A bridge that accepts the connection but never replies must surface as a
+    # GameError (InfrastructureError -> aborted run), not block forever.
+    srv = socket.create_server(("127.0.0.1", 0))
+    conns: list[socket.socket] = []
+    threading.Thread(target=lambda: conns.append(srv.accept()[0]), daemon=True).start()
+    client = GameClient("127.0.0.1", srv.getsockname()[1], timeout=0.2)
+    try:
+        with pytest.raises(GameError, match="timed out"):
+            client.status()
+    finally:
+        client.close()
+        for c in conns:
+            c.close()
+        srv.close()

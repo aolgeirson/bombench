@@ -18,8 +18,10 @@ uv sync                                  # install deps (Python >= 3.12)
 uv run pytest                            # full suite (~50 tests, <1s, no network)
 uv run pytest tests/test_defuser.py -v   # one file
 uv run pytest tests/test_score.py::test_clean_defusal_scores_100 -v  # one test
-uv run python -m bombench.run config.toml   # execute a benchmark run
+uv run python -m bombench.run config.toml   # execute a single benchmark run
 uv run python -m bombench.score runs/<dir>  # re-score an existing run directory
+uv run python -m bombench.suite configs/suite --reps 1   # run the eval suite (× reps) + aggregate
+uv run python -m bombench.aggregate runs/<suite-dir>     # re-aggregate runs -> CSV + markdown
 ```
 
 A run needs a bridge listening on `bridge_host:bridge_port` (the C# mod, which does not exist yet — see "Continuing") and provider credentials: `OPENROUTER_API_KEY` and/or `ANTHROPIC_API_KEY`. Tests need neither: they use `tests/fake_bridge.py` and `tests/fake_provider.py`.

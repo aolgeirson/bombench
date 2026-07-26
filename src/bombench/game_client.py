@@ -14,8 +14,14 @@ class GameError(InfrastructureError):
 
 
 class GameClient:
-    def __init__(self, host: str, port: int):
-        self._sock = socket.create_connection((host, port))
+    def __init__(self, host: str, port: int, timeout: float | None = 120.0):
+        # AI: timeout guards both connect and every subsequent read. A bridge
+        # that accepts the connection but never replies (e.g. a launch coroutine
+        # that hangs when the game isn't in the setup room) would otherwise block
+        # readline() forever; instead it surfaces as a GameError -> aborted run.
+        self._timeout = timeout
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
         self._fh = self._sock.makefile("rwb")
         self._next_id = 1
         self._events: list[GameEvent] = []
@@ -26,7 +32,13 @@ class GameClient:
         self._fh.write(req.to_line())
         self._fh.flush()
         while True:
-            line = self._fh.readline()
+            try:
+                line = self._fh.readline()
+            except TimeoutError as exc:
+                raise GameError(
+                    f"bridge read timed out after {self._timeout}s "
+                    f"(request {req.type!r}); is the game in the setup room?"
+                ) from exc
             if not line:
                 raise GameError("bridge connection closed")
             msg = parse_line(line)

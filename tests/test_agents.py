@@ -22,7 +22,20 @@ def test_respond_returns_text_and_grows_history(tmp_path):
     log.close()
     events = EventLog.read(tmp_path / "events.jsonl")
     assert events[0].type == "llm_call"
-    assert events[0].data == {"agent": "expert", "usage": {"input_tokens": 10, "output_tokens": 5}}
+    assert events[0].data == {"agent": "expert", "reasoning": None,
+                              "response": "Cut the third wire.",
+                              "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+
+def test_llm_call_records_reasoning(tmp_path):
+    expert, provider, log = make_expert(
+        tmp_path, [Completion(text="Cut the third wire.", reasoning="wire 3 is the third.",
+                              usage={"input_tokens": 10, "output_tokens": 5})])
+    expert.respond("Four wires.", round=1)
+    log.close()
+    events = EventLog.read(tmp_path / "events.jsonl")
+    assert events[0].data["reasoning"] == "wire 3 is the third."
+    assert events[0].data["response"] == "Cut the third wire."
 
 
 def test_manual_pdf_attached_exactly_once(tmp_path):

@@ -157,6 +157,54 @@ def test_provider_error_on_persistent_failure(monkeypatch):
     assert calls["n"] == 2  # initial attempt + 1 retry
 
 
+def test_openrouter_captures_reasoning():
+    provider = OpenRouterProvider(model="test", api_key="fake", max_retries=1)
+    body = _ok_body()
+    body["choices"][0]["message"]["reasoning"] = "thinking step by step"
+
+    _mount_transport(provider, lambda request: httpx.Response(200, json=body, request=request))
+
+    completion = provider.complete(system="S", messages=[{"role": "user", "content": [
+        {"type": "text", "text": "hi"}]}])
+    assert completion.reasoning == "thinking step by step"
+
+
+def test_openrouter_reasoning_absent_is_none():
+    provider = OpenRouterProvider(model="test", api_key="fake", max_retries=1)
+
+    _mount_transport(provider, lambda request: httpx.Response(200, json=_ok_body(), request=request))
+
+    completion = provider.complete(system="S", messages=[{"role": "user", "content": [
+        {"type": "text", "text": "hi"}]}])
+    assert completion.reasoning is None
+
+
+def test_openrouter_null_usage_coerced_to_zero():
+    # AI: OpenRouter can return usage=null for some routes/models; token telemetry
+    # going missing must not abort the run.
+    provider = OpenRouterProvider(model="test", api_key="fake", max_retries=1)
+    body = _ok_body()
+    body["usage"] = None
+
+    _mount_transport(provider, lambda request: httpx.Response(200, json=body, request=request))
+
+    completion = provider.complete(system="S", messages=[{"role": "user", "content": [
+        {"type": "text", "text": "hi"}]}])
+    assert completion.usage == {"input_tokens": 0, "output_tokens": 0}
+
+
+def test_openrouter_null_usage_fields_coerced_to_zero():
+    provider = OpenRouterProvider(model="test", api_key="fake", max_retries=1)
+    body = _ok_body()
+    body["usage"] = {"prompt_tokens": None, "completion_tokens": None}
+
+    _mount_transport(provider, lambda request: httpx.Response(200, json=body, request=request))
+
+    completion = provider.complete(system="S", messages=[{"role": "user", "content": [
+        {"type": "text", "text": "hi"}]}])
+    assert completion.usage == {"input_tokens": 0, "output_tokens": 0}
+
+
 def test_provider_retries_then_succeeds(monkeypatch):
     provider = OpenRouterProvider(model="test", api_key="fake", max_retries=3)
     monkeypatch.setattr("time.sleep", lambda _s: None)

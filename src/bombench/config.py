@@ -22,6 +22,7 @@ class RunConfig:
     bridge_port: int
     defuser: AgentConfig
     expert: AgentConfig
+    bridge_timeout: float = 120.0  # seconds; a hung bridge read aborts the run
 
     @classmethod
     def from_toml(cls, path: Path) -> "RunConfig":
@@ -33,6 +34,7 @@ class RunConfig:
             max_actions_per_round=run["max_actions_per_round"],
             bridge_host=run.get("bridge_host", "127.0.0.1"),
             bridge_port=run["bridge_port"],
+            bridge_timeout=run.get("bridge_timeout", 120.0),
             defuser=AgentConfig(provider=defuser["provider"], model=defuser["model"]),
             expert=AgentConfig(
                 provider=expert["provider"], model=expert["model"],

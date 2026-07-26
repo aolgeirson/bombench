@@ -1,11 +1,15 @@
 import json
 
-from bombench.aggregate import aggregate, main
+from bombench.aggregate import _leaderboard, _render_markdown, aggregate, main
 from bombench.events import EventLog
 
 
-def _write_run(run_dir, *, end, strikes, solved, total, mission="wires_v1"):
+def _write_run(run_dir, *, end, strikes, solved, total, mission="wires_v1",
+               model=""):
     run_dir.mkdir(parents=True, exist_ok=True)
+    if model:
+        (run_dir / "config.toml").write_text(
+            f'[run]\nmission = "{mission}"\n[defuser]\nmodel = "{model}"\n')
     log = EventLog(run_dir / "events.jsonl")
     log.emit("run_start", round=0, mission=mission, modules=total)
     for i in range(strikes):
@@ -60,6 +64,31 @@ def test_aggregate_zero_runs():
     assert summary["rows"] == []
     assert summary["defused_count"] == 0
     assert summary["mean_score"] is None
+
+
+def test_leaderboard_groups_by_model_best_first(tmp_path):
+    # model-A: one clean defusal (100); model-B: an exploded partial (25).
+    a = _write_run(tmp_path / "a", end="defused", strikes=0, solved=1, total=1,
+                   model="model-A")
+    b = _write_run(tmp_path / "b", end="exploded", strikes=0, solved=1, total=2,
+                   model="model-B")
+    summary = aggregate([a, b])
+
+    board = _leaderboard(summary["rows"])
+    assert [g["model"] for g in board] == ["model-A", "model-B"]  # best first
+    assert board[0]["defused"] == 1 and board[0]["mean_score"] == 100
+    assert board[1]["defused"] == 0 and board[1]["mean_score"] == 25
+
+    md = _render_markdown(summary)
+    assert "## Per-model leaderboard" in md
+    assert "model-A" in md and "model-B" in md
+
+
+def test_single_model_has_no_leaderboard_section(tmp_path):
+    a = _write_run(tmp_path / "a", end="defused", strikes=0, solved=1, total=1,
+                   model="only")
+    md = _render_markdown(aggregate([a]))
+    assert "Per-model leaderboard" not in md
 
 
 def test_aggregate_cli_writes_files(tmp_path, capsys):

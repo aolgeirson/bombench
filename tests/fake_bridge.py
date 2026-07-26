@@ -91,11 +91,11 @@ class _Keypad(_Module):
         return "strike"
 
 
-_MODULE_TYPES = {"Wires": _Wires, "Button": _Button, "Keypad": _Keypad}
+_MODULE_TYPES = {"Wires": _Wires, "BigButton": _Button, "Keypad": _Keypad}
 
 
 def _parse_spec(spec: str) -> list[type[_Module]]:
-    """'1*Wires 1*Button' -> [_Wires, _Button]. Bare 'Wires' counts as 1; flags ignored."""
+    """'1*Wires 1*BigButton' -> [_Wires, _Button]. Bare 'Wires' counts as 1; flags ignored."""
     out: list[type[_Module]] = []
     for token in spec.split():
         if "time:" in token or ":" in token:

@@ -67,11 +67,11 @@ def test_run_launches_mission_via_dmg_and_logs_composition(tmp_path):
         defuser_completions=[
             Completion(tool_calls=[ToolCall("c1", "end_session", {"reason": "peek"})])],
         expert_completions=[],
-        mission="1*Wires 1*Button 1*Keypad",
+        mission="1*Wires 1*BigButton 1*Keypad",
     )
     assert reason == "end_session"
     run_start = next(e for e in events if e.type == "run_start")
-    assert run_start.data["mission"] == "1*Wires 1*Button 1*Keypad"
+    assert run_start.data["mission"] == "1*Wires 1*BigButton 1*Keypad"
     assert run_start.data["modules"] == 3
     composition = run_start.data["composition"]
     assert [m["type"] for m in composition] == ["wires", "button", "keypad"]
